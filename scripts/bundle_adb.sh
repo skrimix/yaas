@@ -25,7 +25,16 @@ echo "Downloading Android platform-tools for ${OS}..."
 curl -fsSL -o "$tmpdir/platform-tools.zip" "$URL"
 
 echo "Extracting..."
-unzip -q "$tmpdir/platform-tools.zip" -d "$tmpdir"
+if command -v unzip >/dev/null 2>&1; then
+  unzip -q "$tmpdir/platform-tools.zip" -d "$tmpdir"
+elif command -v 7z >/dev/null 2>&1; then
+  7z x -y "$tmpdir/platform-tools.zip" -o"$tmpdir" >/dev/null
+elif command -v 7za >/dev/null 2>&1; then
+  7za x -y "$tmpdir/platform-tools.zip" -o"$tmpdir" >/dev/null
+else
+  echo "Neither unzip nor 7z found" >&2
+  exit 1
+fi
 
 mkdir -p "$DEST"
 if [[ "$OS" == "windows" ]]; then

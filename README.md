@@ -31,7 +31,7 @@ In portable mode, application data is stored alongside the app in `_portable_dat
 
 YAAS uses the following data directories by default:
 
-- macOS: `~/Library/Application Support/YAAS`
+- macOS: `~/Library/Application Support/io.github.skrimix.yaas`
 - Linux: `$XDG_DATA_HOME/YAAS` or `$HOME/.local/share/YAAS`
 - Windows: `%APPDATA%\YAAS`
 

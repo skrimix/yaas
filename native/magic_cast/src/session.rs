@@ -6,7 +6,7 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,14 +17,35 @@ use uuid::Uuid;
 use crate::adb;
 
 const MESSAGE_HANDSHAKE: u32 = 1;
+const MESSAGE_STOP_STREAMING: u32 = 2;
 const MESSAGE_PING: u32 = 3;
+const MESSAGE_PONG: u32 = 4;
+const MESSAGE_START_CASTING: u32 = 7;
+const MESSAGE_STOP_CASTING: u32 = 8;
+const MESSAGE_SET_PROPERTY: u32 = 10;
 const MESSAGE_VIDEO_SEGMENT: u32 = 100;
+const MESSAGE_RESYNC_FRAME: u32 = 101;
 const MESSAGE_AUDIO_SEGMENT: u32 = 102;
+const MESSAGE_INPUT_FORWARDING_STATE: u32 = 205;
 const MESSAGE_LAYER_CONFIGURATION: u32 = 300;
+const MESSAGE_ACTIVATE_LAYER: u32 = 301;
+const MESSAGE_DESTROY_LAYER: u32 = 302;
+const MESSAGE_SET_AUDIO_STATE: u32 = 503;
+const MESSAGE_SET_DEVICE_EYE_FOV_CONFIG: u32 = 600;
+
+const PROPERTY_MAX_WIDTH: &str = "debug.oculus.magic.maxWidth";
+const PROPERTY_MAX_HEIGHT: &str = "debug.oculus.magic.maxHeight";
+
+const XRSP_HEADER_BYTES: usize = 8;
+const XRSP_MAX_PACKET_BYTES: usize = 0x40000;
+const XRSP_FLAG_PADDING: u16 = 0x0008;
+const XRSP_FLAG_INTERNAL_VERSION: u16 = 0x0010;
+const XRSP_TOPIC_MAGIC: u8 = 2;
+
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
+const SECOND_SOCKET_TIMEOUT: Duration = Duration::from_secs(2);
 const VIDEO_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONSECUTIVE_NO_VIDEO_FAILURES: usize = 3;
-
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 
@@ -43,8 +64,9 @@ pub struct CastConfig {
 
 #[derive(Debug)]
 pub struct XrspPacket {
-    pub word0: u16,
-    pub topic: u16,
+    pub flags: u16,
+    pub topic: u8,
+    pub sequence: u16,
     pub payload: Bytes,
 }
 
@@ -58,7 +80,7 @@ pub struct AppHeader {
     pub qos: u32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
 pub struct AppDatagram {
     pub header: AppHeader,
     pub body: Bytes,
@@ -86,6 +108,8 @@ pub struct AudioPacket {
 pub enum StreamEvent {
     Video(VideoPacket),
     Audio(AudioPacket),
+    /// Marks an incomplete or dropped XRSP/`MGIK` datagram or app fragment.
+    PacketLoss,
     /// Marks the end of a device casting session.
     ///
     /// Packets after this event belong to a new session and may restart source counters.
@@ -124,13 +148,23 @@ pub enum SessionEvent {
     Ended(Option<String>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct PeerConnection {
+    id: usize,
+    name: String,
+    socket: TcpStream,
+    saw_incoming: bool,
+}
+
+#[derive(Debug)]
 struct SharedState {
     app_id: u32,
     next_datagram_id: u32,
-    next_topic: u16,
-    output_name: Option<String>,
-    output_socket: Option<TcpStream>,
+    next_sequence: u16,
+    active_layer_id: Option<i32>,
+    device_stopped: bool,
+    peers: Vec<PeerConnection>,
+    output_peer_id: Option<usize>,
 }
 
 impl SharedState {
@@ -138,18 +172,192 @@ impl SharedState {
         Self {
             app_id: 0x1D83_3066,
             next_datagram_id: 1,
-            ..Default::default()
+            next_sequence: 0,
+            active_layer_id: None,
+            device_stopped: false,
+            peers: Vec::new(),
+            output_peer_id: None,
         }
+    }
+}
+
+#[derive(Debug)]
+struct SessionChannel {
+    state: Mutex<SharedState>,
+    ready: Condvar,
+}
+
+impl SessionChannel {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SharedState::new()),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn register_peer(&self, id: usize, name: String, socket: TcpStream) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if state.output_peer_id.is_none() {
+            state.output_peer_id = Some(id);
+            debug!(%name, "selected connection for host-to-device messages");
+        }
+        state.peers.push(PeerConnection {
+            id,
+            name,
+            socket,
+            saw_incoming: false,
+        });
+        self.ready.notify_all();
+    }
+
+    /// Marks `id` as the device-to-host socket and ensures host writes target the peer socket.
+    fn mark_incoming(&self, id: usize) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        let Some(incoming_index) = state.peers.iter().position(|peer| peer.id == id) else {
+            return;
+        };
+        if state.peers[incoming_index].saw_incoming {
+            return;
+        }
+        let incoming_name = state.peers[incoming_index].name.clone();
+        state.peers[incoming_index].saw_incoming = true;
+
+        if state.output_peer_id == Some(id) {
+            let replacement = state
+                .peers
+                .iter()
+                .find(|peer| !peer.saw_incoming)
+                .map(|peer| (peer.id, peer.name.clone()));
+            match replacement {
+                Some((other_id, other_name)) => {
+                    info!(
+                        incoming = %incoming_name,
+                        writer = %other_name,
+                        "device writes on initial socket; switching host writer to peer socket"
+                    );
+                    state.output_peer_id = Some(other_id);
+                }
+                None => {
+                    debug!(
+                        incoming = %incoming_name,
+                        "device writes on initial socket; waiting for peer read socket"
+                    );
+                    state.output_peer_id = None;
+                }
+            }
+            self.ready.notify_all();
+        }
+    }
+
+    fn unregister_peer(&self, id: usize) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.peers.retain(|peer| peer.id != id);
+        if state.output_peer_id == Some(id) {
+            state.output_peer_id = state
+                .peers
+                .iter()
+                .find(|peer| !peer.saw_incoming)
+                .map(|peer| peer.id);
+            self.ready.notify_all();
+        }
+    }
+
+    fn set_app_id(&self, app_id: u32) {
+        self.state.lock().expect("state lock poisoned").app_id = app_id;
+    }
+
+    fn set_active_layer(&self, layer_id: Option<i32>) {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .active_layer_id = layer_id;
+    }
+
+    fn clear_active_layer_if(&self, layer_id: i32) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if state.active_layer_id == Some(layer_id) {
+            state.active_layer_id = None;
+        }
+    }
+
+    fn active_layer_id(&self) -> Option<u32> {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .active_layer_id
+            .and_then(|id| u32::try_from(id).ok())
+    }
+
+    fn mark_device_stopped(&self) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.device_stopped = true;
+        self.ready.notify_all();
+    }
+
+    fn is_device_stopped(&self) -> bool {
+        self.state
+            .lock()
+            .expect("state lock poisoned")
+            .device_stopped
+    }
+
+    fn shutdown_peers(&self) {
+        let state = self.state.lock().expect("state lock poisoned");
+        for peer in &state.peers {
+            let _ = peer.socket.shutdown(Shutdown::Both);
+        }
+        self.ready.notify_all();
+    }
+
+    fn reset(&self) {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        for peer in &state.peers {
+            let _ = peer.socket.shutdown(Shutdown::Both);
+        }
+        state.peers.clear();
+        state.output_peer_id = None;
+        state.active_layer_id = None;
+        state.device_stopped = false;
+        state.next_datagram_id = 1;
+        state.next_sequence = 0;
+        self.ready.notify_all();
+    }
+
+    fn send_message(&self, stop: &AtomicBool, body: &[u8]) -> Result<()> {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        let deadline = Instant::now() + SECOND_SOCKET_TIMEOUT;
+        while state.output_peer_id.is_none() {
+            if state.peers.is_empty() || state.device_stopped || stop.load(Ordering::SeqCst) {
+                return Err("no device connection available for host-to-device message".into());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("timed out waiting for device host-to-device socket".into());
+            }
+            let step = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            let (guard, _) = self
+                .ready
+                .wait_timeout(state, step)
+                .expect("state lock poisoned");
+            state = guard;
+        }
+        write_state_message(&mut state, body)
+    }
+
+    fn try_send_immediate(&self, body: &[u8]) -> Result<()> {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        write_state_message(&mut state, body)
     }
 }
 
 #[derive(Clone)]
 pub struct LiveSession {
     config: CastConfig,
-    state: Arc<Mutex<SharedState>>,
+    channel: Arc<SessionChannel>,
     stop: Arc<AtomicBool>,
     active_connections: Arc<AtomicUsize>,
-    connections: Arc<Mutex<Vec<TcpStream>>>,
     video_segments: Arc<AtomicUsize>,
     last_video_at: Arc<Mutex<Option<Instant>>>,
     event_tx: mpsc::Sender<StreamEvent>,
@@ -159,14 +367,21 @@ pub struct LiveSession {
 /// Handle for sending live casting control messages.
 #[derive(Clone)]
 pub struct LiveControl {
-    state: Arc<Mutex<SharedState>>,
+    channel: Arc<SessionChannel>,
+    stop: Arc<AtomicBool>,
 }
 
 impl LiveControl {
+    /// Returns the currently active device stream layer ID, if known.
+    pub fn active_layer_id(&self) -> Option<u32> {
+        self.channel.active_layer_id()
+    }
+
     /// Requests a new sync frame for `layer_id`.
     pub fn request_resync_frame(&self, layer_id: u32) -> Result<()> {
         let layer_id = i32::try_from(layer_id).map_err(|_| "layer ID is too large")?;
-        send_shared_message(&self.state, &encode_resync_frame(layer_id))
+        self.channel
+            .send_message(&self.stop, &encode_resync_frame(layer_id))
     }
 }
 
@@ -276,10 +491,9 @@ impl LiveSession {
     ) -> Self {
         Self {
             config,
-            state: Arc::new(Mutex::new(SharedState::new())),
+            channel: Arc::new(SessionChannel::new()),
             stop,
             active_connections: Arc::new(AtomicUsize::new(0)),
-            connections: Arc::new(Mutex::new(Vec::new())),
             video_segments: Arc::new(AtomicUsize::new(0)),
             last_video_at: Arc::new(Mutex::new(None)),
             event_tx,
@@ -290,7 +504,8 @@ impl LiveSession {
     /// Returns a handle that can send control messages while the server is running.
     pub fn control(&self) -> LiveControl {
         LiveControl {
-            state: self.state.clone(),
+            channel: self.channel.clone(),
+            stop: self.stop.clone(),
         }
     }
 
@@ -322,7 +537,7 @@ impl LiveSession {
             self.video_segments.load(Ordering::SeqCst),
         );
 
-        while !self.stop.load(Ordering::SeqCst) {
+        while !self.stop.load(Ordering::SeqCst) && !self.channel.is_device_stopped() {
             let active_connections = self.active_connections.load(Ordering::SeqCst);
             let video_segments = self.video_segments.load(Ordering::SeqCst);
             let last_video_at = *self.last_video_at.lock().expect("last video lock poisoned");
@@ -333,6 +548,9 @@ impl LiveSession {
                 video_segments,
                 last_video_at,
             ) {
+                if self.stop.load(Ordering::SeqCst) || self.channel.is_device_stopped() {
+                    break;
+                }
                 match outcome {
                     RecoveryOutcome::Recover {
                         reason,
@@ -344,7 +562,7 @@ impl LiveSession {
                         );
                         let _ = self.event_tx.send(StreamEvent::Discontinuity);
                         let _ = self.session_tx.send(SessionEvent::Recovering);
-                        self.reset_host_session_state();
+                        self.channel.reset();
                         reap_finished_workers(&mut workers);
                         runtime
                             .block_on(run_adb_recovery_with_reconnect(&self.config, &self.stop))?;
@@ -367,56 +585,45 @@ impl LiveSession {
                 }
             }
 
-            match listener.accept() {
-                Ok((stream, address)) => {
-                    accepted += 1;
-                    let name = format!("conn{accepted}");
-                    info!(
-                        %name,
-                        ip = %address.ip(),
-                        port = address.port(),
-                        "device connected"
-                    );
-                    stream.set_nonblocking(false)?;
-                    stream.set_nodelay(true).ok();
-                    self.active_connections.fetch_add(1, Ordering::SeqCst);
-                    let _ = self.session_tx.send(SessionEvent::DeviceConnected);
+            loop {
+                match listener.accept() {
+                    Ok((stream, address)) => {
+                        accepted += 1;
+                        let peer_id = accepted;
+                        let name = format!("conn{peer_id}");
+                        info!(
+                            %name,
+                            ip = %address.ip(),
+                            port = address.port(),
+                            "device connected"
+                        );
+                        stream.set_nonblocking(false)?;
+                        stream.set_nodelay(true).ok();
+                        self.active_connections.fetch_add(1, Ordering::SeqCst);
+                        let _ = self.session_tx.send(SessionEvent::DeviceConnected);
 
-                    {
-                        let mut state = self.state.lock().expect("state lock poisoned");
-                        if state.output_socket.is_none() {
-                            state.output_name = Some(name.clone());
-                            state.output_socket = Some(stream.try_clone()?);
-                            debug!(%name, "using this connection for host-to-device messages");
-                        }
+                        self.channel
+                            .register_peer(peer_id, name.clone(), stream.try_clone()?);
+
+                        let worker_session = self.clone();
+                        workers.push(thread::spawn(move || {
+                            worker_session.connection_loop(peer_id, name, stream);
+                        }));
                     }
-
-                    self.connections
-                        .lock()
-                        .expect("connections lock poisoned")
-                        .push(stream.try_clone()?);
-
-                    let worker_session = self.clone();
-                    workers.push(thread::spawn(move || {
-                        worker_session.connection_loop(name, stream);
-                    }));
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        reap_finished_workers(&mut workers);
+                        thread::sleep(Duration::from_millis(20));
+                        break;
+                    }
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    reap_finished_workers(&mut workers);
-                    thread::sleep(Duration::from_millis(20));
-                }
-                Err(error) => return Err(error.into()),
             }
         }
 
-        for socket in self
-            .connections
-            .lock()
-            .expect("connections lock poisoned")
-            .iter()
-        {
-            let _ = socket.shutdown(Shutdown::Both);
+        if !self.channel.is_device_stopped() {
+            let _ = self.channel.try_send_immediate(&encode_stop_casting());
         }
+        self.channel.shutdown_peers();
 
         for worker in workers {
             let _ = worker.join();
@@ -425,19 +632,7 @@ impl LiveSession {
         Ok(())
     }
 
-    fn reset_host_session_state(&self) {
-        let mut state = self.state.lock().expect("state lock poisoned");
-        state.output_socket = None;
-        state.output_name = None;
-        state.next_datagram_id = 1;
-        state.next_topic = 0;
-        self.connections
-            .lock()
-            .expect("connections lock poisoned")
-            .clear();
-    }
-
-    fn connection_loop(&self, name: String, mut stream: TcpStream) {
+    fn connection_loop(&self, peer_id: usize, name: String, mut stream: TcpStream) {
         let mut pending_partials: Option<PendingPartials> = None;
         let mut pending_app_fragments: Option<PendingAppFragments> = None;
 
@@ -458,12 +653,40 @@ impl LiveSession {
                 }
             };
 
+            self.channel.mark_incoming(peer_id);
+
+            if packet.topic != XRSP_TOPIC_MAGIC {
+                debug!(
+                    %name,
+                    flags = format_args!("0x{:04x}", packet.flags),
+                    topic = packet.topic,
+                    sequence = packet.sequence,
+                    payload_bytes = packet.payload.len(),
+                    "ignoring non-magic XRSP topic"
+                );
+                continue;
+            }
+
             if packet.payload.starts_with(b"MGIK") && packet.payload.len() >= 8 {
+                if let Some(abandoned) = pending_partials.take() {
+                    warn!(
+                        %name,
+                        received = abandoned.partials.len(),
+                        expected = abandoned.partial_count,
+                        "incomplete MGIK datagram before next marker"
+                    );
+                    let _ = self.event_tx.send(StreamEvent::PacketLoss);
+                }
                 let partial_count = read_u32_le(&packet.payload, 4).unwrap_or(0) as usize;
-                pending_partials = Some(PendingPartials {
-                    partial_count,
-                    partials: Vec::with_capacity(partial_count),
-                });
+                if (1..=1024).contains(&partial_count) {
+                    pending_partials = Some(PendingPartials {
+                        partial_count,
+                        partials: Vec::with_capacity(partial_count),
+                    });
+                } else {
+                    warn!(%name, partial_count, "ignoring invalid MGIK partial count");
+                    let _ = self.event_tx.send(StreamEvent::PacketLoss);
+                }
                 continue;
             }
 
@@ -472,13 +695,18 @@ impl LiveSession {
                 if pending.partials.len() == pending.partial_count {
                     let pending = pending_partials.take().expect("pending partials exist");
                     if let Some(datagram) = datagram_from_partials(pending.partials) {
-                        if let Some(datagram) =
-                            reassemble_app_fragment(datagram, &mut pending_app_fragments)
-                        {
+                        let (assembled, dropped) =
+                            reassemble_app_fragment(datagram, &mut pending_app_fragments);
+                        if dropped {
+                            warn!(%name, "dropped incomplete fragmented app message");
+                            let _ = self.event_tx.send(StreamEvent::PacketLoss);
+                        }
+                        if let Some(datagram) = assembled {
                             self.handle_datagram(&name, datagram);
                         }
                     } else {
-                        debug!(%name, "ignoring partial group without an app header");
+                        warn!(%name, "ignoring partial group without an app header");
+                        let _ = self.event_tx.send(StreamEvent::PacketLoss);
                     }
                 }
                 continue;
@@ -490,16 +718,21 @@ impl LiveSession {
                     body: packet.payload.slice(24..),
                     received_at: Instant::now(),
                 };
-                if let Some(datagram) =
-                    reassemble_app_fragment(datagram, &mut pending_app_fragments)
-                {
+                let (assembled, dropped) =
+                    reassemble_app_fragment(datagram, &mut pending_app_fragments);
+                if dropped {
+                    warn!(%name, "dropped incomplete fragmented app message");
+                    let _ = self.event_tx.send(StreamEvent::PacketLoss);
+                }
+                if let Some(datagram) = assembled {
                     self.handle_datagram(&name, datagram);
                 }
             } else {
                 debug!(
                     %name,
-                    word0 = format_args!("0x{:04x}", packet.word0),
+                    flags = format_args!("0x{:04x}", packet.flags),
                     topic = packet.topic,
+                    sequence = packet.sequence,
                     payload_bytes = packet.payload.len(),
                     payload_prefix_hex = hex_head(&packet.payload),
                     "unhandled packet"
@@ -508,18 +741,11 @@ impl LiveSession {
         }
 
         self.active_connections.fetch_sub(1, Ordering::SeqCst);
-        let mut state = self.state.lock().expect("state lock poisoned");
-        if state.output_name.as_deref() == Some(&name) {
-            state.output_socket = None;
-            state.output_name = None;
-        }
+        self.channel.unregister_peer(peer_id);
     }
 
     fn handle_datagram(&self, name: &str, datagram: AppDatagram) {
-        {
-            let mut state = self.state.lock().expect("state lock poisoned");
-            state.app_id = datagram.header.app_id;
-        }
+        self.channel.set_app_id(datagram.header.app_id);
 
         let message_type = match read_u32_be(&datagram.body, 0) {
             Some(value) => value,
@@ -531,21 +757,43 @@ impl LiveSession {
                 info!(%name, "received Handshake; sending initial casting configuration");
                 self.send_initial_casting_messages();
             }
+            MESSAGE_STOP_STREAMING | MESSAGE_STOP_CASTING => {
+                info!(%name, message_type, "device stopped casting");
+                self.channel.mark_device_stopped();
+                self.stop.store(true, Ordering::SeqCst);
+                self.channel.shutdown_peers();
+            }
             MESSAGE_PING => {
                 if let Some(timestamp) = read_i32_be(&datagram.body, 4) {
                     self.send_message(&encode_pong(timestamp));
                 }
             }
             MESSAGE_LAYER_CONFIGURATION => {
-                info!(%name, "received LayerConfiguration; activating stream layer");
-                self.send_message(&encode_resync_frame(0));
+                let layer_id = read_i32_be(&datagram.body, 4).unwrap_or(0);
+                let width = read_i32_be(&datagram.body, 8);
+                let height = read_i32_be(&datagram.body, 12);
+                info!(
+                    %name,
+                    layer_id,
+                    ?width,
+                    ?height,
+                    "received LayerConfiguration; activating stream layer"
+                );
+                self.channel.set_active_layer(Some(layer_id));
+                self.send_message(&encode_resync_frame(layer_id));
                 self.send_message(&encode_input_forwarding_state(0));
                 if self.config.audio {
                     self.send_message(&encode_set_audio_state(1));
                 }
-                self.send_message(&encode_resync_frame(0));
-                self.send_message(&encode_activate_layer(0));
-                self.send_message(&encode_resync_frame(0));
+                self.send_message(&encode_resync_frame(layer_id));
+                self.send_message(&encode_activate_layer(layer_id));
+                self.send_message(&encode_resync_frame(layer_id));
+            }
+            MESSAGE_DESTROY_LAYER => {
+                if let Some(layer_id) = read_i32_be(&datagram.body, 4) {
+                    info!(%name, layer_id, "received DestroyLayer");
+                    self.channel.clear_active_layer_if(layer_id);
+                }
             }
             MESSAGE_VIDEO_SEGMENT => {
                 if datagram.body.len() < 16 {
@@ -598,6 +846,14 @@ impl LiveSession {
 
     fn send_initial_casting_messages(&self) {
         self.send_message(&encode_set_device_eye_fov_config(0, 0, 0, 0));
+        self.send_message(&encode_set_property(
+            PROPERTY_MAX_WIDTH,
+            &self.config.width.to_string(),
+        ));
+        self.send_message(&encode_set_property(
+            PROPERTY_MAX_HEIGHT,
+            &self.config.height.to_string(),
+        ));
         self.send_message(&encode_start_casting(
             self.config.width,
             self.config.height,
@@ -609,7 +865,7 @@ impl LiveSession {
     }
 
     fn send_message(&self, body: &[u8]) {
-        if let Err(error) = send_shared_message(&self.state, body) {
+        if let Err(error) = self.channel.send_message(&self.stop, body) {
             warn!("failed to send message to device: {error}");
         }
     }
@@ -647,24 +903,29 @@ pub fn datagram_from_partials(partials: Vec<XrspPacket>) -> Option<AppDatagram> 
     })
 }
 
+/// Reassembles multi-datagram app messages, returning `(completed_message, dropped_incomplete)`.
 fn reassemble_app_fragment(
     datagram: AppDatagram,
     pending: &mut Option<PendingAppFragments>,
-) -> Option<AppDatagram> {
+) -> (Option<AppDatagram>, bool) {
     if datagram.header.partial_count <= 1 {
-        *pending = None;
-        return Some(datagram);
+        let dropped = pending.take().is_some();
+        return (Some(datagram), dropped);
     }
 
     if datagram.header.partial_index == 0 {
-        *pending = Some(PendingAppFragments {
-            header: datagram.header,
-            bodies: vec![datagram.body],
-        });
-        return None;
+        let dropped = pending
+            .replace(PendingAppFragments {
+                header: datagram.header,
+                bodies: vec![datagram.body],
+            })
+            .is_some();
+        return (None, dropped);
     }
 
-    let group = pending.as_mut()?;
+    let Some(group) = pending.as_mut() else {
+        return (None, true);
+    };
 
     let expected_index = group.bodies.len() as u32;
     let matches_group = group.header.app_id == datagram.header.app_id
@@ -673,12 +934,12 @@ fn reassemble_app_fragment(
         && datagram.header.partial_index == expected_index;
     if !matches_group {
         *pending = None;
-        return None;
+        return (None, true);
     }
 
     group.bodies.push(datagram.body);
     if group.bodies.len() < group.header.partial_count as usize {
-        return None;
+        return (None, false);
     }
 
     let group = pending.take().expect("pending app fragments exist");
@@ -688,11 +949,14 @@ fn reassemble_app_fragment(
         body.extend_from_slice(&fragment);
     }
 
-    Some(AppDatagram {
-        header: group.header,
-        body: body.freeze(),
-        received_at: datagram.received_at,
-    })
+    (
+        Some(AppDatagram {
+            header: group.header,
+            body: body.freeze(),
+            received_at: datagram.received_at,
+        }),
+        false,
+    )
 }
 
 pub fn parse_app_header(payload: &[u8]) -> Option<AppHeader> {
@@ -719,16 +983,27 @@ fn is_plausible_app_header(header: AppHeader) -> bool {
         && header.message_id < 1_000_000
 }
 
-pub fn make_xrsp_packet(payload: &[u8], topic: u16) -> Vec<u8> {
-    let total_length = 8 + payload.len();
-    let padded_length = (total_length + 3) & !3;
-    let mut packet = Vec::with_capacity(padded_length);
-    packet.extend_from_slice(&0x0210u16.to_le_bytes());
-    packet.extend_from_slice(&((padded_length / 4 - 1) as u16).to_le_bytes());
-    packet.extend_from_slice(&topic.to_le_bytes());
+pub fn make_xrsp_packet(payload: &[u8], sequence: u16) -> Vec<u8> {
+    make_xrsp_packet_on_topic(XRSP_TOPIC_MAGIC, sequence, payload)
+}
+
+pub fn make_xrsp_packet_on_topic(topic: u8, sequence: u16, payload: &[u8]) -> Vec<u8> {
+    let padding = (4 - (payload.len() & 3)) & 3;
+    let total_length = XRSP_HEADER_BYTES + payload.len() + padding;
+    let mut flags = XRSP_FLAG_INTERNAL_VERSION | (u16::from(topic & 0x3F) << 8);
+    if padding != 0 {
+        flags |= XRSP_FLAG_PADDING;
+    }
+    let mut packet = Vec::with_capacity(total_length);
+    packet.extend_from_slice(&flags.to_le_bytes());
+    packet.extend_from_slice(&((total_length / 4 - 1) as u16).to_le_bytes());
+    packet.extend_from_slice(&sequence.to_le_bytes());
     packet.extend_from_slice(&0u16.to_le_bytes());
     packet.extend_from_slice(payload);
-    packet.resize(padded_length, 0);
+    if padding != 0 {
+        packet.resize(total_length, 0);
+        packet[total_length - 1] = padding as u8;
+    }
     packet
 }
 
@@ -781,36 +1056,52 @@ pub fn effective_fixed_fps(fps: u32) -> u32 {
     }
 }
 
-fn read_xrsp_packet(stream: &mut TcpStream) -> io::Result<Option<XrspPacket>> {
-    let mut header = [0u8; 8];
+fn read_xrsp_packet(stream: &mut impl Read) -> io::Result<Option<XrspPacket>> {
+    let mut header = [0u8; XRSP_HEADER_BYTES];
     if !read_exact_or_closed(stream, &mut header)? {
         return Ok(None);
     }
 
-    let word0 = u16::from_le_bytes([header[0], header[1]]);
+    let flags = u16::from_le_bytes([header[0], header[1]]);
     let length_words_minus_one = u16::from_le_bytes([header[2], header[3]]);
-    let topic = u16::from_le_bytes([header[4], header[5]]);
+    let sequence = u16::from_le_bytes([header[4], header[5]]);
     let total_length = (usize::from(length_words_minus_one) + 1) * 4;
-    if total_length < 8 {
+    if !(XRSP_HEADER_BYTES..=XRSP_MAX_PACKET_BYTES).contains(&total_length) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("bad XRSP packet length: {total_length}"),
         ));
     }
 
-    let mut payload = vec![0u8; total_length - 8];
+    let mut payload = vec![0u8; total_length - XRSP_HEADER_BYTES];
     if !read_exact_or_closed(stream, &mut payload)? {
         return Ok(None);
     }
 
+    if flags & XRSP_FLAG_PADDING != 0 {
+        let padding = usize::from(*payload.last().unwrap_or(&0));
+        if padding == 0 || padding > payload.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "bad XRSP packet padding: {padding} for body length {}",
+                    payload.len()
+                ),
+            ));
+        }
+        payload.truncate(payload.len() - padding);
+    }
+
+    let topic = ((flags >> 8) & 0x3F) as u8;
     Ok(Some(XrspPacket {
-        word0,
+        flags,
         topic,
+        sequence,
         payload: Bytes::from(payload),
     }))
 }
 
-fn read_exact_or_closed(stream: &mut TcpStream, output: &mut [u8]) -> io::Result<bool> {
+fn read_exact_or_closed(stream: &mut impl Read, output: &mut [u8]) -> io::Result<bool> {
     let mut read = 0usize;
     while read < output.len() {
         match stream.read(&mut output[read..]) {
@@ -832,30 +1123,45 @@ fn app_payload(app_id: u32, datagram_id: u32, message_id: u32, body: &[u8]) -> V
     payload
 }
 
-fn send_shared_message(state: &Arc<Mutex<SharedState>>, body: &[u8]) -> Result<()> {
-    let mut state = state.lock().expect("state lock poisoned");
-    if state.output_socket.is_none() {
+fn write_state_message(state: &mut SharedState, body: &[u8]) -> Result<()> {
+    let Some(output_id) = state.output_peer_id else {
         return Err("no device connection available for host-to-device message".into());
-    }
-
+    };
     let datagram_id = state.next_datagram_id;
     state.next_datagram_id = state.next_datagram_id.wrapping_add(1);
-    let topic = state.next_topic;
-    state.next_topic = state.next_topic.wrapping_add(1);
+    let sequence = state.next_sequence;
+    state.next_sequence = state.next_sequence.wrapping_add(1);
 
     let payload = app_payload(state.app_id, datagram_id, datagram_id, body);
-    let packet = make_xrsp_packet(&payload, topic);
-    state
-        .output_socket
-        .as_mut()
-        .expect("output socket was checked above")
-        .write_all(&packet)?;
+    let packet = make_xrsp_packet(&payload, sequence);
+    let peer = state
+        .peers
+        .iter_mut()
+        .find(|peer| peer.id == output_id)
+        .ok_or("selected output connection is no longer active")?;
+    peer.socket.write_all(&packet)?;
     Ok(())
+}
+
+fn put_magic_string(output: &mut Vec<u8>, value: &str) {
+    let bytes = value.as_bytes();
+    output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+    output.extend_from_slice(bytes);
+    let padding = (4 - (bytes.len() & 3)) & 3;
+    output.resize(output.len() + padding, 0);
+}
+
+fn encode_set_property(key: &str, value: &str) -> Vec<u8> {
+    let mut body = Vec::with_capacity(12 + key.len() + value.len());
+    body.extend_from_slice(&MESSAGE_SET_PROPERTY.to_be_bytes());
+    put_magic_string(&mut body, key);
+    put_magic_string(&mut body, value);
+    body
 }
 
 fn encode_set_device_eye_fov_config(inward: i32, outward: i32, up: i32, down: i32) -> Vec<u8> {
     let mut body = Vec::with_capacity(20);
-    body.extend_from_slice(&600u32.to_be_bytes());
+    body.extend_from_slice(&MESSAGE_SET_DEVICE_EYE_FOV_CONFIG.to_be_bytes());
     for value in [inward, outward, up, down] {
         body.extend_from_slice(&value.to_be_bytes());
     }
@@ -871,7 +1177,7 @@ fn encode_start_casting(
     stabilization: u32,
 ) -> Vec<u8> {
     let mut body = Vec::with_capacity(28);
-    body.extend_from_slice(&7u32.to_be_bytes());
+    body.extend_from_slice(&MESSAGE_START_CASTING.to_be_bytes());
     body.extend_from_slice(&width.to_be_bytes());
     body.extend_from_slice(&height.to_be_bytes());
     body.extend_from_slice(&fov.to_be_bytes());
@@ -881,27 +1187,28 @@ fn encode_start_casting(
     body
 }
 
+fn encode_stop_casting() -> Vec<u8> {
+    MESSAGE_STOP_CASTING.to_be_bytes().to_vec()
+}
+
 fn encode_pong(timestamp: i32) -> Vec<u8> {
-    let mut body = Vec::with_capacity(8);
-    body.extend_from_slice(&4u32.to_be_bytes());
-    body.extend_from_slice(&timestamp.to_be_bytes());
-    body
+    encode_i32_message(MESSAGE_PONG, timestamp)
 }
 
 fn encode_resync_frame(layer_id: i32) -> Vec<u8> {
-    encode_i32_message(101, layer_id)
+    encode_i32_message(MESSAGE_RESYNC_FRAME, layer_id)
 }
 
 fn encode_activate_layer(layer_id: i32) -> Vec<u8> {
-    encode_i32_message(301, layer_id)
+    encode_i32_message(MESSAGE_ACTIVATE_LAYER, layer_id)
 }
 
 fn encode_input_forwarding_state(state: i32) -> Vec<u8> {
-    encode_i32_message(205, state)
+    encode_i32_message(MESSAGE_INPUT_FORWARDING_STATE, state)
 }
 
 fn encode_set_audio_state(state: i32) -> Vec<u8> {
-    encode_i32_message(503, state)
+    encode_i32_message(MESSAGE_SET_AUDIO_STATE, state)
 }
 
 fn encode_i32_message(message_type: u32, value: i32) -> Vec<u8> {
@@ -1248,19 +1555,6 @@ async fn run_adb_recovery(config: &CastConfig) -> Result<()> {
         &config.device,
         &[
             "am",
-            "broadcast",
-            "-a",
-            "com.oculus.vrguardianservice.JsonCmdUserBroadcast",
-            "--es",
-            "cmd",
-            r#"{"settings":{"name":"guardian_paused","action":"set","val":true}}"#,
-        ],
-    )
-    .await?;
-    adb::shell(
-        &config.device,
-        &[
-            "am",
             "start-foreground-service",
             "-n",
             "com.oculus.magicislandcastingservice/.CastingService",
@@ -1285,21 +1579,33 @@ async fn run_adb_recovery(config: &CastConfig) -> Result<()> {
     Ok(())
 }
 
-/// Best-effort device cleanup after a session ends, matching the official tool's shutdown
-/// broadcast and removing the `adb reverse` forward set up at session start.
+/// Best-effort device cleanup after a session ends: stops active casting, disables panel
+/// streaming, stops the foreground service to clear any stale streamer instance, and removes
+/// the `adb reverse` forward set up at session start.
 async fn run_adb_teardown(config: &CastConfig) {
-    if let Err(error) = adb::shell_best_effort(
-        &config.device,
+    for args in [
+        &[
+            "am",
+            "broadcast",
+            "-a",
+            "com.oculus.magicislandcastingservice.STOP_CASTING",
+        ][..],
         &[
             "am",
             "broadcast",
             "-a",
             "com.oculus.magicislandcastingservice.DISABLE_PANEL_STREAMING",
-        ],
-    )
-    .await
-    {
-        debug!("casting teardown broadcast failed: {error}");
+        ][..],
+        &[
+            "am",
+            "stopservice",
+            "-n",
+            "com.oculus.magicislandcastingservice/.CastingService",
+        ][..],
+    ] {
+        if let Err(error) = adb::shell_best_effort(&config.device, args).await {
+            debug!(?args, "casting teardown command failed: {error}");
+        }
     }
     if let Err(error) = adb::remove_reverse(&config.device, config.port).await {
         debug!("casting teardown reverse removal failed: {error}");
@@ -1491,10 +1797,231 @@ mod tests {
     #[test]
     fn xrsp_packet_round_trip_header() {
         let packet = make_xrsp_packet(b"abcde", 42);
-        assert_eq!(u16::from_le_bytes([packet[0], packet[1]]), 0x0210);
+        assert_eq!(u16::from_le_bytes([packet[0], packet[1]]), 0x0218);
         assert_eq!(u16::from_le_bytes([packet[4], packet[5]]), 42);
         assert_eq!(packet.len() % 4, 0);
         assert_eq!(&packet[8..13], b"abcde");
+        assert_eq!(packet.last().copied(), Some(3));
+
+        let mut cursor = std::io::Cursor::new(&packet);
+        let decoded = read_xrsp_packet(&mut cursor)
+            .expect("read padded packet")
+            .expect("packet present");
+        assert_eq!(decoded.topic, XRSP_TOPIC_MAGIC);
+        assert_eq!(decoded.sequence, 42);
+        assert_eq!(&decoded.payload[..], b"abcde");
+    }
+
+    #[test]
+    fn xrsp_unpadded_packet_clears_padding_flag() {
+        let packet = make_xrsp_packet(b"abcd", 7);
+        assert_eq!(u16::from_le_bytes([packet[0], packet[1]]), 0x0210);
+        assert_eq!(packet.len(), 12);
+
+        let mut cursor = std::io::Cursor::new(&packet);
+        let decoded = read_xrsp_packet(&mut cursor)
+            .expect("read aligned packet")
+            .expect("packet present");
+        assert_eq!(decoded.topic, XRSP_TOPIC_MAGIC);
+        assert_eq!(decoded.sequence, 7);
+        assert_eq!(&decoded.payload[..], b"abcd");
+    }
+
+    #[test]
+    fn xrsp_rejects_invalid_padding_length() {
+        let mut packet = make_xrsp_packet(b"abc", 1);
+        *packet.last_mut().unwrap() = 0;
+        let mut cursor = std::io::Cursor::new(&packet);
+        assert!(read_xrsp_packet(&mut cursor).is_err());
+
+        *packet.last_mut().unwrap() = 9;
+        let mut cursor = std::io::Cursor::new(&packet);
+        assert!(read_xrsp_packet(&mut cursor).is_err());
+    }
+
+    #[test]
+    fn set_property_encodes_four_byte_aligned_strings() {
+        let encoded = encode_set_property("debug.oculus.magic.maxHeight", "2208");
+        assert_eq!(read_u32_be(&encoded, 0), Some(MESSAGE_SET_PROPERTY));
+        // Key length = 28 (already 4-byte aligned): 4 + 28 = 32 bytes.
+        assert_eq!(read_u32_be(&encoded, 4), Some(28));
+        assert_eq!(&encoded[8..36], b"debug.oculus.magic.maxHeight");
+        // Value length = 4: 4 + 4 = 8 bytes.
+        assert_eq!(read_u32_be(&encoded, 36), Some(4));
+        assert_eq!(&encoded[40..44], b"2208");
+        assert_eq!(encoded.len(), 44);
+
+        let unaligned = encode_set_property("abc", "1");
+        assert_eq!(unaligned.len() % 4, 0);
+        assert_eq!(read_u32_be(&unaligned, 4), Some(3));
+        assert_eq!(&unaligned[8..12], b"abc\0");
+        assert_eq!(read_u32_be(&unaligned, 12), Some(1));
+        assert_eq!(&unaligned[16..20], b"1\0\0\0");
+    }
+
+    #[test]
+    fn channel_switches_writer_when_device_transmits_on_first_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let _device_tx = TcpStream::connect(addr).expect("connect first socket");
+        let (server_first, _) = listener.accept().expect("accept first socket");
+        let mut device_rx = TcpStream::connect(addr).expect("connect second socket");
+        let (server_second, _) = listener.accept().expect("accept second socket");
+
+        let channel = SessionChannel::new();
+        channel.register_peer(1, "conn1".to_string(), server_first);
+        channel.register_peer(2, "conn2".to_string(), server_second);
+
+        // Device transmits on conn1, so host messages must go out on conn2.
+        channel.mark_incoming(1);
+        channel
+            .send_message(&AtomicBool::new(false), &encode_pong(123))
+            .expect("send message on swapped socket");
+
+        let packet = read_xrsp_packet(&mut device_rx)
+            .expect("read host packet")
+            .expect("packet received");
+        assert_eq!(packet.topic, XRSP_TOPIC_MAGIC);
+        assert_eq!(&packet.payload[24..], &encode_pong(123)[..]);
+    }
+
+    #[test]
+    fn channel_waits_for_second_socket_when_first_is_incoming() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+
+        let _device_tx = TcpStream::connect(addr).expect("connect first socket");
+        let (server_first, _) = listener.accept().expect("accept first socket");
+
+        let channel = Arc::new(SessionChannel::new());
+        channel.register_peer(1, "conn1".to_string(), server_first);
+        channel.mark_incoming(1);
+
+        let register_channel = channel.clone();
+        let connector = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            let device_rx = TcpStream::connect(addr).expect("connect second socket");
+            let (server_second, _) = listener.accept().expect("accept second socket");
+            register_channel.register_peer(2, "conn2".to_string(), server_second);
+            device_rx
+        });
+
+        channel
+            .send_message(&AtomicBool::new(false), &encode_stop_casting())
+            .expect("wait for second socket and send");
+        let mut device_rx = connector.join().expect("join connector");
+        let packet = read_xrsp_packet(&mut device_rx)
+            .expect("read host packet")
+            .expect("packet received");
+        assert_eq!(&packet.payload[24..], &encode_stop_casting()[..]);
+    }
+
+    #[test]
+    fn handshake_layer_activation_and_device_stop_use_protocol_fields() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let mut device_rx = TcpStream::connect(addr).expect("connect reader");
+        let (server_rx_peer, _) = listener.accept().expect("accept reader");
+        let _device_tx = TcpStream::connect(addr).expect("connect writer");
+        let (server_tx_peer, _) = listener.accept().expect("accept writer");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (event_tx, _event_rx) = mpsc::channel();
+        let (session_tx, _session_rx) = mpsc::channel();
+        let session = LiveSession::new(
+            CastConfig {
+                device: adb::test_device(),
+                fps: 60,
+                width: 2064,
+                height: 2208,
+                audio: true,
+                adaptively_skip_frames: false,
+                port: 0,
+            },
+            stop.clone(),
+            event_tx,
+            session_tx,
+        );
+        session
+            .channel
+            .register_peer(1, "conn1".to_string(), server_rx_peer);
+        session
+            .channel
+            .register_peer(2, "conn2".to_string(), server_tx_peer);
+        session.channel.mark_incoming(2);
+
+        let make_datagram = |body: Vec<u8>| AppDatagram {
+            header: AppHeader {
+                app_id: 0x1234_5678,
+                datagram_id: 1,
+                message_id: 1,
+                partial_index: 0,
+                partial_count: 1,
+                qos: 2,
+            },
+            body: Bytes::from(body),
+            received_at: Instant::now(),
+        };
+
+        // 1. Handshake triggers SetDeviceEyeFovConfig + maxWidth/maxHeight SetProperty + StartCasting.
+        let mut handshake = MESSAGE_HANDSHAKE.to_be_bytes().to_vec();
+        handshake.extend_from_slice(&1i32.to_be_bytes());
+        put_magic_string(&mut handshake, "tcpclient,localhost,4445");
+        session.handle_datagram("conn2", make_datagram(handshake));
+
+        let mut startup_types = Vec::new();
+        for _ in 0..4 {
+            let pkt = read_xrsp_packet(&mut device_rx).unwrap().unwrap();
+            startup_types.push(read_u32_be(&pkt.payload, 24).unwrap());
+        }
+        assert_eq!(
+            startup_types,
+            vec![
+                MESSAGE_SET_DEVICE_EYE_FOV_CONFIG,
+                MESSAGE_SET_PROPERTY,
+                MESSAGE_SET_PROPERTY,
+                MESSAGE_START_CASTING,
+            ]
+        );
+
+        // 2. LayerConfiguration activates and syncs the advertised layer_id.
+        let mut layer_cfg = MESSAGE_LAYER_CONFIGURATION.to_be_bytes().to_vec();
+        layer_cfg.extend_from_slice(&7i32.to_be_bytes());
+        layer_cfg.extend_from_slice(&2064i32.to_be_bytes());
+        layer_cfg.extend_from_slice(&2208i32.to_be_bytes());
+        session.handle_datagram("conn2", make_datagram(layer_cfg));
+
+        let mut layer_msgs = Vec::new();
+        for _ in 0..6 {
+            let pkt = read_xrsp_packet(&mut device_rx).unwrap().unwrap();
+            let msg_type = read_u32_be(&pkt.payload, 24).unwrap();
+            let arg = read_i32_be(&pkt.payload, 28).unwrap();
+            layer_msgs.push((msg_type, arg));
+        }
+        assert_eq!(
+            layer_msgs,
+            vec![
+                (MESSAGE_RESYNC_FRAME, 7),
+                (MESSAGE_INPUT_FORWARDING_STATE, 0),
+                (MESSAGE_SET_AUDIO_STATE, 1),
+                (MESSAGE_RESYNC_FRAME, 7),
+                (MESSAGE_ACTIVATE_LAYER, 7),
+                (MESSAGE_RESYNC_FRAME, 7),
+            ]
+        );
+
+        // 3. DestroyLayer clears active layer when matching.
+        session.handle_datagram(
+            "conn2",
+            make_datagram(encode_i32_message(MESSAGE_DESTROY_LAYER, 7)),
+        );
+        assert_eq!(session.channel.state.lock().unwrap().active_layer_id, None);
+
+        // 4. Device StopCasting stops the session cleanly.
+        session.handle_datagram("conn2", make_datagram(encode_stop_casting()));
+        assert!(session.channel.is_device_stopped());
+        assert!(stop.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1505,18 +2032,21 @@ mod tests {
         }
         let partials = vec![
             XrspPacket {
-                word0: 0x0210,
-                topic: 0,
+                flags: 0x0210,
+                topic: XRSP_TOPIC_MAGIC,
+                sequence: 0,
                 payload: Bytes::from(header_payload),
             },
             XrspPacket {
-                word0: 0x0210,
-                topic: 0,
+                flags: 0x0210,
+                topic: XRSP_TOPIC_MAGIC,
+                sequence: 1,
                 payload: Bytes::from_static(b"hello"),
             },
             XrspPacket {
-                word0: 0x0210,
-                topic: 0,
+                flags: 0x0210,
+                topic: XRSP_TOPIC_MAGIC,
+                sequence: 2,
                 payload: Bytes::from_static(b" world"),
             },
         ];
@@ -1552,14 +2082,56 @@ mod tests {
         };
         let mut pending = None;
 
-        assert!(reassemble_app_fragment(first, &mut pending).is_none());
-        let datagram =
-            reassemble_app_fragment(second, &mut pending).expect("complete app datagram");
+        assert_eq!(reassemble_app_fragment(first, &mut pending), (None, false));
+        let (datagram, dropped) = reassemble_app_fragment(second, &mut pending);
+        assert!(!dropped);
+        let datagram = datagram.expect("complete app datagram");
 
         assert_eq!(datagram.header.message_id, 20);
         assert_eq!(
             &datagram.body[..],
             b"\x00\x00\x00\x64video-prefix-continuation"
+        );
+    }
+
+    #[test]
+    fn app_fragments_report_incomplete_groups() {
+        let make = |message_id, partial_index, partial_count| AppDatagram {
+            header: AppHeader {
+                app_id: 7,
+                datagram_id: 1,
+                message_id,
+                partial_index,
+                partial_count,
+                qos: 2,
+            },
+            body: Bytes::from_static(b"part"),
+            received_at: Instant::now(),
+        };
+
+        let mut pending = None;
+        // Missing fragment 0.
+        assert_eq!(
+            reassemble_app_fragment(make(1, 1, 2), &mut pending),
+            (None, true)
+        );
+        // Start fragment 0, then abandon it when a single-part message arrives.
+        assert_eq!(
+            reassemble_app_fragment(make(2, 0, 2), &mut pending),
+            (None, false)
+        );
+        let (completed, dropped) = reassemble_app_fragment(make(3, 0, 1), &mut pending);
+        assert!(dropped);
+        assert!(completed.is_some());
+
+        // Start fragment 0, then lose fragment 1 and receive fragment 0 of next message.
+        assert_eq!(
+            reassemble_app_fragment(make(4, 0, 2), &mut pending),
+            (None, false)
+        );
+        assert_eq!(
+            reassemble_app_fragment(make(5, 0, 2), &mut pending),
+            (None, true)
         );
     }
 

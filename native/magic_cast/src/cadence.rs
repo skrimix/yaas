@@ -160,6 +160,12 @@ impl AdaptivePacer {
         self.last_arrival_ns = Some(arrival_ns);
     }
 
+    /// Clears the rolling source-rate window while retaining the current FPS estimate.
+    pub fn reset_rate_window(&mut self, arrival_ns: u64) {
+        self.rate.reset_after_stall(arrival_ns);
+        self.last_arrival_ns = Some(arrival_ns);
+    }
+
     /// Starts or resumes presentation when the buffer has reached its refill threshold.
     ///
     /// `buffered_frames` is the number of frames currently held in the playback buffer.

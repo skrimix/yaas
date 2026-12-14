@@ -25,6 +25,14 @@ use crate::{
 const DEFAULT_RESOLUTION: (u32, u32) = (1800, 1920);
 const QUEST_3_RESOLUTION: (u32, u32) = (2064, 2208);
 const XRSP_PORT: u16 = 4445;
+
+fn resolution_for_product(product: &str) -> (u32, u32) {
+    if product.eq_ignore_ascii_case("eureka") || product.eq_ignore_ascii_case("panther") {
+        QUEST_3_RESOLUTION
+    } else {
+        DEFAULT_RESOLUTION
+    }
+}
 /// Stop the session if no HTTP player connects within this time to avoid unbounded buffering.
 const PLAYER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -127,11 +135,7 @@ impl NativeCastingManager {
                 return;
             }
         };
-        let (width, height) = if device.product.eq_ignore_ascii_case("eureka") {
-            QUEST_3_RESOLUTION
-        } else {
-            DEFAULT_RESOLUTION
-        };
+        let (width, height) = resolution_for_product(&device.product);
         let config = magic_cast::SessionConfig {
             device: device.inner.clone(),
             fps,
@@ -330,5 +334,20 @@ impl NativeCastingManager {
             Toast::send("Casting stopped".to_string(), error.clone(), true, None);
             manager.emit_state(NativeCastingState::Idle, None, Some(error));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quest_3_and_3s_use_higher_eye_buffer_resolution() {
+        assert_eq!(resolution_for_product("eureka"), QUEST_3_RESOLUTION);
+        assert_eq!(resolution_for_product("EUREKA"), QUEST_3_RESOLUTION);
+        assert_eq!(resolution_for_product("panther"), QUEST_3_RESOLUTION);
+        assert_eq!(resolution_for_product("Panther"), QUEST_3_RESOLUTION);
+        assert_eq!(resolution_for_product("hollywood"), DEFAULT_RESOLUTION);
+        assert_eq!(resolution_for_product("seacliff"), DEFAULT_RESOLUTION);
     }
 }

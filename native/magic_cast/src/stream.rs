@@ -28,9 +28,11 @@ const AUDIO_PLAYOUT_LEAD_MS: i64 = 50;
 const AUDIO_SILENCE_CHUNK_MS: i64 = 20;
 const HTTP_PATH: &str = "/cast.mkv";
 const MAX_HTTP_REQUEST_BYTES: usize = 8 * 1024;
-/// Request a device sync frame before hard catch-up (reference tooling default: off).
-const RESYNC_ON_LAG: bool = false;
-
+/// Request a device sync frame before hard catch-up so stale P-frames can be discarded cleanly.
+const RESYNC_ON_LAG: bool = true;
+const LAG_RESYNC_MIN_INTERVAL: Duration = Duration::from_secs(2);
+const CORRUPTION_RESYNC_MIN_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_LATENCY_SAMPLES: usize = 4_096;
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
     /// Device selected on an already running ADB server.
@@ -253,8 +255,9 @@ fn run_http_sink(
         }
 
         match rx.recv_timeout(playout.wait_timeout(Instant::now())) {
-            Ok(StreamEvent::Video(video_packet)) => playout.push_video(video_packet),
+            Ok(StreamEvent::Video(video_packet)) => playout.push_video(video_packet, &control),
             Ok(StreamEvent::Audio(audio_packet)) => playout.push_audio(audio_packet),
+            Ok(StreamEvent::PacketLoss) => playout.handle_packet_loss(Instant::now(), &control),
             Ok(StreamEvent::Discontinuity) => playout.handle_discontinuity(Instant::now()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -396,11 +399,58 @@ struct PendingResync {
     previous_gop_index: u32,
 }
 
+struct LatencyStats {
+    samples: VecDeque<f64>,
+    total_count: u64,
+    total_sum_ms: f64,
+    max_ms: f64,
+}
+
+impl LatencyStats {
+    fn new() -> Self {
+        Self {
+            samples: VecDeque::with_capacity(MAX_LATENCY_SAMPLES),
+            total_count: 0,
+            total_sum_ms: 0.0,
+            max_ms: 0.0,
+        }
+    }
+
+    fn record(&mut self, latency_ms: f64) {
+        if self.samples.len() == MAX_LATENCY_SAMPLES {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(latency_ms);
+        self.total_count += 1;
+        self.total_sum_ms += latency_ms;
+        self.max_ms = self.max_ms.max(latency_ms);
+    }
+
+    fn log(&self, name: &str) {
+        if self.total_count == 0 || self.samples.is_empty() {
+            return;
+        }
+        let mut sorted: Vec<f64> = self.samples.iter().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let mean = self.total_sum_ms / self.total_count as f64;
+        info!(
+            samples = self.total_count,
+            window_samples = sorted.len(),
+            mean_ms = format_args!("{mean:.1}"),
+            p95_ms = format_args!("{:.1}", percentile(&sorted, 0.95)),
+            p99_ms = format_args!("{:.1}", percentile(&sorted, 0.99)),
+            max_ms = format_args!("{:.1}", self.max_ms),
+            "{name} stats"
+        );
+    }
+}
+
 struct PacedPlayout {
     pacer: AdaptivePacer,
     audio_enabled: bool,
     resync_enabled: bool,
     video_config_record: Option<Vec<u8>>,
+    pending_inband_config: Option<Vec<u8>>,
     anchor: Option<Instant>,
     playback_started_at: Option<Instant>,
     playback_origin_ns: Option<u64>,
@@ -413,21 +463,29 @@ struct PacedPlayout {
     next_audio_pts_ms: i64,
     started: bool,
     awaiting_keyframe: bool,
-    last_canonical_index: Option<u32>,
+    recovering_from_gap: bool,
+    reset_rate_on_next_keyframe: bool,
+    last_layer_id: Option<u32>,
+    last_video_position: Option<(u32, u32)>,
     timeline_index: u64,
     input_video_frames: usize,
     admitted_video_frames: usize,
+    sequence_gaps: usize,
+    dropped_corrupt_frames: usize,
+    packet_loss_events: usize,
+    config_updates: usize,
     status_window_start: Option<Instant>,
     status_window_input_frames: usize,
     latency_window_sum_ms: f64,
     latency_window_count: usize,
     max_buffer_age: Duration,
-    frame_latency_ms: Vec<f64>,
+    frame_latency: LatencyStats,
     event_tx: Option<mpsc::Sender<SessionEvent>>,
     rebuffer_started: Option<Instant>,
     rebuffer_time: Duration,
     pending_resync: Option<PendingResync>,
     last_resync_request: Option<Instant>,
+    last_corruption_resync: Option<Instant>,
     resync_requests: usize,
     resync_successes: usize,
     resync_timeouts: usize,
@@ -443,6 +501,7 @@ impl PacedPlayout {
             audio_enabled: config.audio,
             resync_enabled: config.resync_on_lag,
             video_config_record: None,
+            pending_inband_config: None,
             anchor: None,
             playback_started_at: None,
             playback_origin_ns: None,
@@ -455,21 +514,29 @@ impl PacedPlayout {
             next_audio_pts_ms: 0,
             started: false,
             awaiting_keyframe: true,
-            last_canonical_index: None,
+            recovering_from_gap: false,
+            reset_rate_on_next_keyframe: false,
+            last_layer_id: None,
+            last_video_position: None,
             timeline_index: 0,
             input_video_frames: 0,
             admitted_video_frames: 0,
+            sequence_gaps: 0,
+            dropped_corrupt_frames: 0,
+            packet_loss_events: 0,
+            config_updates: 0,
             status_window_start: None,
             status_window_input_frames: 0,
             latency_window_sum_ms: 0.0,
             latency_window_count: 0,
             max_buffer_age: Duration::ZERO,
-            frame_latency_ms: Vec::new(),
+            frame_latency: LatencyStats::new(),
             event_tx: None,
             rebuffer_started: None,
             rebuffer_time: Duration::ZERO,
             pending_resync: None,
             last_resync_request: None,
+            last_corruption_resync: None,
             resync_requests: 0,
             resync_successes: 0,
             resync_timeouts: 0,
@@ -495,10 +562,20 @@ impl PacedPlayout {
         self.audio_buffer.clear();
         self.audio_source_origin_ms = None;
         self.last_audio_source_timestamp_ms = None;
-        self.last_canonical_index = None;
+        self.last_layer_id = None;
+        self.last_video_position = None;
         self.awaiting_keyframe = true;
+        self.recovering_from_gap = false;
+        self.reset_rate_on_next_keyframe = self.started;
+        if self.started {
+            self.pending_inband_config = self
+                .video_config_record
+                .as_deref()
+                .and_then(avcc_parameter_set_nals);
+        }
         self.pending_resync = None;
         self.last_resync_request = None;
+        self.last_corruption_resync = None;
         self.pacer.force_refill();
         if self.started && self.rebuffer_started.is_none() {
             self.rebuffer_started = Some(now);
@@ -506,42 +583,127 @@ impl PacedPlayout {
         info!("device stream restarted; cleared playback buffers");
     }
 
-    fn push_video(&mut self, packet: VideoPacket) {
+    fn handle_packet_loss(&mut self, now: Instant, control: &LiveControl) {
+        self.packet_loss_events += 1;
+        if let Some(layer_id) = self.last_layer_id.or_else(|| control.active_layer_id()) {
+            self.request_corruption_resync(now, layer_id, control);
+        }
+    }
+
+    fn request_corruption_resync(&mut self, now: Instant, layer_id: u32, control: &LiveControl) {
+        let ready = self.last_corruption_resync.is_none_or(|last| {
+            now.saturating_duration_since(last) >= CORRUPTION_RESYNC_MIN_INTERVAL
+        });
+        if !ready {
+            return;
+        }
+        match control.request_resync_frame(layer_id) {
+            Ok(()) => {
+                self.last_corruption_resync = Some(now);
+                self.resync_requests += 1;
+            }
+            Err(error) => debug!("corruption ResyncFrame request skipped: {error}"),
+        }
+    }
+
+    fn push_video(&mut self, packet: VideoPacket, control: &LiveControl) {
+        self.last_layer_id = Some(packet.layer_id);
         let repack = annexb_to_avcc(&packet.data);
-        if self.video_config_record.is_none() && !repack.config_record.is_empty() {
-            self.video_config_record = Some(repack.config_record);
+        if !repack.config_record.is_empty() {
+            let config_changed =
+                self.video_config_record.as_deref() != Some(repack.config_record.as_slice());
+            if !self.started {
+                if config_changed && self.video_config_record.is_some() {
+                    self.video_buffer.clear();
+                    self.awaiting_keyframe = true;
+                    self.last_video_position = None;
+                    self.reset_rate_on_next_keyframe = true;
+                }
+                self.video_config_record = Some(repack.config_record);
+            } else {
+                self.pending_inband_config = avcc_parameter_set_nals(&repack.config_record);
+                if config_changed {
+                    let dimensions = h264_dimensions_from_avcc(&repack.config_record);
+                    info!(
+                        ?dimensions,
+                        "updated mid-stream H.264 configuration; awaiting keyframe"
+                    );
+                    self.video_config_record = Some(repack.config_record);
+                    self.config_updates += 1;
+                    self.awaiting_keyframe = true;
+                    self.recovering_from_gap = false;
+                    self.last_video_position = None;
+                    self.reset_rate_on_next_keyframe = true;
+                }
+            }
         }
         if repack.packetized.is_empty() {
             return;
         }
         self.input_video_frames += 1;
+
         if self.awaiting_keyframe {
             if !packet.is_keyframe {
+                if self.recovering_from_gap {
+                    self.dropped_corrupt_frames += 1;
+                    self.request_corruption_resync(packet.received_at, packet.layer_id, control);
+                }
                 return;
             }
             self.awaiting_keyframe = false;
+            self.recovering_from_gap = false;
             if self.anchor.is_none() {
                 self.anchor = Some(packet.received_at);
             }
+        } else if !packet.is_keyframe {
+            let expected = self
+                .last_video_position
+                .map(|(gop, canonical)| (gop, canonical.wrapping_add(1)));
+            if expected != Some((packet.gop_index, packet.canonical_index)) {
+                warn!(
+                    expected = ?expected,
+                    actual = ?(packet.gop_index, packet.canonical_index),
+                    "missing H.264 reference frame; dropping until next keyframe"
+                );
+                self.sequence_gaps += 1;
+                self.dropped_corrupt_frames += 1;
+                self.awaiting_keyframe = true;
+                self.recovering_from_gap = true;
+                self.last_video_position = None;
+                self.reset_rate_on_next_keyframe = true;
+                self.request_corruption_resync(packet.received_at, packet.layer_id, control);
+                return;
+            }
         }
-        let step = self
-            .last_canonical_index
-            .map(|previous| packet.canonical_index.wrapping_sub(previous))
-            .filter(|step| (1..=10_000).contains(step))
-            .unwrap_or(1);
-        if self.last_canonical_index.is_some() {
-            self.timeline_index = self.timeline_index.saturating_add(u64::from(step));
+
+        if self.admitted_video_frames > 0 {
+            self.timeline_index = self.timeline_index.saturating_add(1);
         }
-        self.last_canonical_index = Some(packet.canonical_index);
+        self.last_video_position = Some((packet.gop_index, packet.canonical_index));
 
         let received_ns = self.instant_ns(packet.received_at);
+        if self.reset_rate_on_next_keyframe {
+            self.reset_rate_on_next_keyframe = false;
+            self.pacer.reset_rate_window(received_ns);
+        }
         self.pacer.observe_frame(received_ns, self.timeline_index);
+
+        let data = if packet.is_keyframe {
+            if let Some(mut prefix) = self.pending_inband_config.take() {
+                prefix.extend_from_slice(&repack.packetized);
+                prefix
+            } else {
+                repack.packetized
+            }
+        } else {
+            repack.packetized
+        };
         self.video_buffer.push_back(BufferedVideoFrame {
             received_ns,
             layer_id: packet.layer_id,
             gop_index: packet.gop_index,
             is_keyframe: packet.is_keyframe,
-            data: repack.packetized,
+            data,
         });
         self.admitted_video_frames += 1;
         self.log_live_status(packet.received_at);
@@ -576,22 +738,46 @@ impl PacedPlayout {
         self.resolve_pending_resync(now, now_ns);
 
         let mut ready = Vec::new();
-        let catch_up = self.pacer.catch_up_frames(
+        let mut catch_up = self.pacer.catch_up_frames(
             now_ns,
             self.video_buffer.len(),
             self.video_buffer.front().map(|frame| frame.received_ns),
         );
+        if catch_up > 0
+            && self.pending_resync.is_none()
+            && let Some(position) = self
+                .video_buffer
+                .iter()
+                .rposition(|frame| frame.is_keyframe)
+                .filter(|&pos| pos > 0)
+        {
+            for _ in 0..position {
+                self.video_buffer.pop_front();
+            }
+            self.pacer.record_catch_up(position);
+            self.pacer.force_refill();
+            self.rebuffer_started = Some(now);
+            info!(
+                discarded_frames = position,
+                "skipped stale buffered frames to newer keyframe"
+            );
+            catch_up = self.pacer.catch_up_frames(
+                now_ns,
+                self.video_buffer.len(),
+                self.video_buffer.front().map(|frame| frame.received_ns),
+            );
+        }
         if catch_up > 0 && self.pending_resync.is_none() {
             if self.should_request_resync(now) {
-                let frame = self
+                let newest = self
                     .video_buffer
-                    .front()
+                    .back()
                     .expect("catch-up requires a buffered frame");
-                match control.request_resync_frame(frame.layer_id) {
+                match control.request_resync_frame(newest.layer_id) {
                     Ok(()) => {
                         self.pending_resync = Some(PendingResync {
                             requested_at: now,
-                            previous_gop_index: frame.gop_index,
+                            previous_gop_index: newest.gop_index,
                         });
                         self.last_resync_request = Some(now);
                         self.resync_requests += 1;
@@ -713,16 +899,20 @@ impl PacedPlayout {
         if let Some(position) = self
             .video_buffer
             .iter()
-            .position(|frame| frame.is_keyframe && frame.gop_index != pending.previous_gop_index)
+            .rposition(|frame| frame.is_keyframe && frame.gop_index != pending.previous_gop_index)
         {
             for _ in 0..position {
                 self.video_buffer.pop_front();
             }
+            self.pacer.record_catch_up(position);
             self.pending_resync = None;
             self.resync_successes += 1;
             self.pacer.force_refill();
             self.rebuffer_started = Some(now);
-            info!("ResyncFrame request produced a keyframe; refilling playback buffer");
+            info!(
+                discarded_frames = position,
+                "ResyncFrame request produced a keyframe; refilling playback buffer"
+            );
         } else if now.saturating_duration_since(pending.requested_at) >= Duration::from_millis(250)
         {
             self.pending_resync = None;
@@ -740,7 +930,7 @@ impl PacedPlayout {
 
     fn should_request_resync(&self, now: Instant) -> bool {
         let interval_elapsed = match self.last_resync_request {
-            Some(last) => now.saturating_duration_since(last) >= Duration::from_secs(2),
+            Some(last) => now.saturating_duration_since(last) >= LAG_RESYNC_MIN_INTERVAL,
             None => true,
         };
         self.resync_enabled && interval_elapsed
@@ -767,7 +957,7 @@ impl PacedPlayout {
         let candidate = presentation_ns.saturating_sub(origin_ns) / 1_000_000;
         let pts_ms = monotonic_pts_ms(candidate as i64, &mut self.last_pts_ms);
         let latency_ms = presentation_ns.saturating_sub(frame.received_ns) as f64 / 1_000_000.0;
-        self.frame_latency_ms.push(latency_ms);
+        self.frame_latency.record(latency_ms);
         self.latency_window_sum_ms += latency_ms;
         self.latency_window_count += 1;
         TimedPacket::Video {
@@ -869,6 +1059,10 @@ impl PacedPlayout {
         info!(
             input_video_frames = self.input_video_frames,
             admitted_video_frames = self.admitted_video_frames,
+            sequence_gaps = self.sequence_gaps,
+            dropped_corrupt_frames = self.dropped_corrupt_frames,
+            packet_loss_events = self.packet_loss_events,
+            config_updates = self.config_updates,
             estimated_source_fps = format_args!("{:.2}", self.pacer.estimated_fps()),
             target_buffer_frames = self.pacer.target_buffer_frames(),
             buffered_frames = self.video_buffer.len(),
@@ -889,7 +1083,7 @@ impl PacedPlayout {
             dropped_audio_packets = self.dropped_audio_packets,
             "paced playback stats"
         );
-        log_metric_stats("frame_latency", &self.frame_latency_ms);
+        self.frame_latency.log("frame_latency");
     }
 }
 
@@ -901,20 +1095,45 @@ fn signed_duration_ms(later: Instant, earlier: Instant) -> i64 {
     }
 }
 
-fn log_metric_stats(name: &str, values: &[f64]) {
-    if values.is_empty() {
-        return;
+/// Extracts SPS and PPS NAL units from an `AVCDecoderConfigurationRecord` as 4-byte
+/// big-endian length-prefixed AVCC NAL units suitable for prepending to an IDR frame.
+fn avcc_parameter_set_nals(config_record: &[u8]) -> Option<Vec<u8>> {
+    if config_record.len() < 7 || config_record[0] != 1 {
+        return None;
     }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(f64::total_cmp);
-    let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
-    info!(
-        mean_ms = format_args!("{mean:.1}"),
-        p95_ms = format_args!("{:.1}", percentile(&sorted, 0.95)),
-        p99_ms = format_args!("{:.1}", percentile(&sorted, 0.99)),
-        max_ms = format_args!("{:.1}", sorted.last().unwrap()),
-        "{name} stats"
-    );
+    let mut offset = 5usize;
+    let sps_count = usize::from(*config_record.get(offset)? & 0x1F);
+    offset += 1;
+    if sps_count == 0 {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(config_record.len() + 8);
+    for _ in 0..sps_count {
+        let len = usize::from(u16::from_be_bytes(
+            config_record.get(offset..offset + 2)?.try_into().ok()?,
+        ));
+        offset += 2;
+        let sps = config_record.get(offset..offset + len)?;
+        offset += len;
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.extend_from_slice(sps);
+    }
+
+    let pps_count = usize::from(*config_record.get(offset)?);
+    offset += 1;
+    for _ in 0..pps_count {
+        let len = usize::from(u16::from_be_bytes(
+            config_record.get(offset..offset + 2)?.try_into().ok()?,
+        ));
+        offset += 2;
+        let pps = config_record.get(offset..offset + len)?;
+        offset += len;
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.extend_from_slice(pps);
+    }
+
+    Some(out)
 }
 
 fn percentile(sorted: &[f64], quantile: f64) -> f64 {
@@ -1051,23 +1270,25 @@ mod tests {
         let now = Instant::now();
         let mut playout = PacedPlayout::new(&config).expect("create paced playout");
 
-        playout.push_video(test_video_packet(now, false, 7));
-        playout.push_video(test_video_packet(now, true, 5));
+        let control = test_disconnected_control();
+        playout.push_video(test_video_packet(now, false, 7), &control);
+        playout.push_video(test_video_packet(now, true, 5), &control);
         assert!(!playout.ready_to_start());
 
         let mut second = test_video_packet(now + Duration::from_millis(17), false, 1);
         second.canonical_index = 1;
-        playout.push_video(second);
+        playout.push_video(second, &control);
         assert!(playout.ready_to_start());
     }
 
     #[test]
     fn paced_discontinuity_refills_from_keyframe_and_accepts_restarted_audio() {
         let config = test_playout_config();
+        let control = test_disconnected_control();
         let now = Instant::now();
         let mut playout = PacedPlayout::new(&config).expect("create paced playout");
-        playout.push_video(test_video_packet(now, false, 7));
-        playout.push_video(test_video_packet(now, true, 5));
+        playout.push_video(test_video_packet(now, false, 7), &control);
+        playout.push_video(test_video_packet(now, true, 5), &control);
         playout.start(now);
         playout.last_pts_ms = Some(120);
         playout.next_audio_pts_ms = 500;
@@ -1086,13 +1307,15 @@ mod tests {
         assert!(playout.awaiting_keyframe);
         assert!(playout.pacer.is_filling());
 
-        playout.push_video(test_video_packet(
-            now + Duration::from_millis(200),
-            false,
-            1,
-        ));
+        playout.push_video(
+            test_video_packet(now + Duration::from_millis(200), false, 1),
+            &control,
+        );
         assert!(playout.video_buffer.is_empty());
-        playout.push_video(test_video_packet(now + Duration::from_millis(220), true, 5));
+        playout.push_video(
+            test_video_packet(now + Duration::from_millis(220), true, 5),
+            &control,
+        );
         assert_eq!(playout.video_buffer.len(), 1);
 
         playout.push_audio(test_audio_packet(5, now + Duration::from_millis(600), 20));
@@ -1108,24 +1331,22 @@ mod tests {
     fn paced_hard_catch_up_emits_dependency_frames_with_monotonic_pts() {
         let mut config = test_playout_config();
         config.audio = false;
+        config.resync_on_lag = false;
         config.pacing.min_buffer_frames = 2;
         config.pacing.hard_latency_ms = 10.0;
+        let control = test_disconnected_control();
         let now = Instant::now();
         let mut playout = PacedPlayout::new(&config).expect("create paced playout");
-        playout.push_video(test_video_packet(now, false, 7));
-        playout.push_video(test_video_packet(now, true, 5));
+        playout.push_video(test_video_packet(now, false, 7), &control);
+        playout.push_video(test_video_packet(now, true, 5), &control);
         for index in 1..=5 {
             let mut packet = test_video_packet(now + Duration::from_millis(index), false, 1);
             packet.canonical_index = index as u32;
-            playout.push_video(packet);
+            playout.push_video(packet, &control);
         }
         playout.start(now + Duration::from_millis(6));
 
-        let (tx, _rx) = mpsc::channel();
-        let (session_tx, _session_rx) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let session = LiveSession::new(test_cast_config(), stop, tx, session_tx);
-        let output = playout.take_ready(now + Duration::from_millis(20), &session.control());
+        let output = playout.take_ready(now + Duration::from_millis(20), &control);
         let pts = output
             .iter()
             .filter_map(|packet| match packet {
@@ -1137,7 +1358,14 @@ mod tests {
         assert_eq!(playout.pacer.stats().catch_up_frames, 4);
         assert_eq!(output.len(), 5);
         assert!(pts.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(&playout.frame_latency_ms[..4], &[20.0, 19.0, 18.0, 17.0]);
+        let recorded: Vec<f64> = playout
+            .frame_latency
+            .samples
+            .iter()
+            .copied()
+            .take(4)
+            .collect();
+        assert_eq!(recorded, vec![20.0, 19.0, 18.0, 17.0]);
         assert_eq!(playout.video_buffer.len(), 1);
     }
 
@@ -1427,5 +1655,159 @@ mod tests {
             is_keyframe,
             data: Bytes::from(data),
         }
+    }
+
+    fn test_disconnected_control() -> LiveControl {
+        let (tx, _rx) = mpsc::channel();
+        let (session_tx, _session_rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        LiveSession::new(test_cast_config(), stop, tx, session_tx).control()
+    }
+
+    #[test]
+    fn paced_sequence_gap_requests_resync_and_drops_corrupt_p_frames() {
+        let config = test_playout_config();
+        let control = test_disconnected_control();
+        let now = Instant::now();
+        let mut playout = PacedPlayout::new(&config).expect("create paced playout");
+
+        playout.push_video(test_video_packet(now, false, 7), &control);
+        playout.push_video(test_video_packet(now, true, 5), &control);
+
+        let mut p1 = test_video_packet(now + Duration::from_millis(16), false, 1);
+        p1.canonical_index = 1;
+        playout.push_video(p1, &control);
+        assert_eq!(playout.video_buffer.len(), 2);
+
+        // canonical_index = 2 was lost; canonical_index = 3 and 4 must be dropped until IDR.
+        let mut p3 = test_video_packet(now + Duration::from_millis(48), false, 1);
+        p3.canonical_index = 3;
+        playout.push_video(p3, &control);
+        let mut p4 = test_video_packet(now + Duration::from_millis(64), false, 1);
+        p4.canonical_index = 4;
+        playout.push_video(p4, &control);
+
+        assert_eq!(playout.sequence_gaps, 1);
+        assert_eq!(playout.dropped_corrupt_frames, 2);
+        assert!(playout.awaiting_keyframe);
+        assert_eq!(playout.video_buffer.len(), 2);
+
+        // Next GOP keyframe restores normal admission.
+        let mut recovery_idr = test_video_packet(now + Duration::from_millis(80), true, 5);
+        recovery_idr.gop_index = 3;
+        recovery_idr.canonical_index = 0;
+        playout.push_video(recovery_idr, &control);
+
+        let mut next_p = test_video_packet(now + Duration::from_millis(96), false, 1);
+        next_p.gop_index = 3;
+        next_p.canonical_index = 1;
+        playout.push_video(next_p, &control);
+
+        assert!(!playout.awaiting_keyframe);
+        assert_eq!(playout.video_buffer.len(), 4);
+    }
+
+    #[test]
+    fn paced_lag_catch_up_skips_directly_to_buffered_keyframe() {
+        let mut config = test_playout_config();
+        config.audio = false;
+        config.pacing.min_buffer_frames = 1;
+        config.pacing.hard_latency_ms = 50.0;
+        let control = test_disconnected_control();
+        let now = Instant::now();
+        let mut playout = PacedPlayout::new(&config).expect("create paced playout");
+
+        playout.push_video(test_video_packet(now, false, 7), &control);
+        playout.push_video(test_video_packet(now, true, 5), &control);
+        for index in 1..=3 {
+            let mut p = test_video_packet(now + Duration::from_millis(index), false, 1);
+            p.canonical_index = index as u32;
+            playout.push_video(p, &control);
+        }
+        // A fresh keyframe arrives later in the buffer.
+        let mut fresh_idr = test_video_packet(now + Duration::from_millis(90), true, 5);
+        fresh_idr.gop_index = 3;
+        fresh_idr.canonical_index = 0;
+        playout.push_video(fresh_idr, &control);
+        playout.start(now + Duration::from_millis(95));
+
+        let output = playout.take_ready(now + Duration::from_millis(100), &control);
+        assert_eq!(playout.pacer.stats().catch_up_frames, 4);
+        assert_eq!(output.len(), 1);
+        assert!(matches!(
+            output[0],
+            TimedPacket::Video {
+                is_keyframe: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn paced_midstream_sps_pps_update_prepends_inband_parameter_sets() {
+        let mut config = test_playout_config();
+        config.audio = false;
+        config.pacing.min_buffer_frames = 1;
+        let control = test_disconnected_control();
+        let now = Instant::now();
+        let mut playout = PacedPlayout::new(&config).expect("create paced playout");
+
+        playout.push_video(test_video_packet(now, false, 7), &control);
+        playout.push_video(test_video_packet(now, true, 5), &control);
+        playout.start(now);
+        let _ = playout.take_ready(now, &control);
+
+        // New encoder configuration (different SPS profile/level) arrives mid-stream.
+        let new_sps_pps = VideoPacket {
+            received_at: now + Duration::from_millis(20),
+            layer_id: 0,
+            gop_index: 3,
+            canonical_index: 0,
+            is_keyframe: false,
+            data: Bytes::from_static(&[
+                0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F, 0xCA, 0xFE, 0, 0, 0, 1, 0x68, 0xCE, 0x06, 0xF2,
+            ]),
+        };
+        playout.push_video(new_sps_pps, &control);
+        assert_eq!(playout.config_updates, 1);
+        assert!(playout.awaiting_keyframe);
+
+        // Non-keyframe before the new IDR is ignored.
+        let mut stray_p = test_video_packet(now + Duration::from_millis(25), false, 1);
+        stray_p.gop_index = 3;
+        stray_p.canonical_index = 1;
+        playout.push_video(stray_p, &control);
+        assert!(playout.video_buffer.is_empty());
+
+        // New IDR carries length-prefixed SPS + PPS ahead of the IDR slice.
+        let mut new_idr = test_video_packet(now + Duration::from_millis(30), true, 5);
+        new_idr.gop_index = 4;
+        new_idr.canonical_index = 0;
+        playout.push_video(new_idr, &control);
+        assert_eq!(playout.video_buffer.len(), 1);
+
+        let data = &playout.video_buffer.front().unwrap().data;
+        // First length-prefixed NAL is SPS (6 bytes, 0x67), second is PPS (4 bytes, 0x68), third is IDR (1 byte, 0x05).
+        assert_eq!(&data[0..4], &6u32.to_be_bytes());
+        assert_eq!(data[4] & 0x1F, 7);
+        assert_eq!(&data[10..14], &4u32.to_be_bytes());
+        assert_eq!(data[14] & 0x1F, 8);
+        assert_eq!(&data[18..22], &1u32.to_be_bytes());
+        assert_eq!(data[22] & 0x1F, 5);
+    }
+
+    #[test]
+    fn frame_latency_stats_bounds_window_and_preserves_exact_mean_and_max() {
+        let mut stats = LatencyStats::new();
+        stats.record(500.0);
+        for _ in 0..(MAX_LATENCY_SAMPLES + 100) {
+            stats.record(10.0);
+        }
+
+        assert_eq!(stats.samples.len(), MAX_LATENCY_SAMPLES);
+        assert_eq!(stats.total_count, (MAX_LATENCY_SAMPLES + 101) as u64);
+        assert_eq!(stats.max_ms, 500.0);
+        let expected_sum = 500.0 + (MAX_LATENCY_SAMPLES + 100) as f64 * 10.0;
+        assert!((stats.total_sum_ms - expected_sum).abs() < 1e-6);
     }
 }

@@ -1,11 +1,13 @@
 #include "flutter_window.h"
 
 #include <optional>
+#include <utility>
 
 #include "flutter/generated_plugin_registrant.h"
 
-FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+FlutterWindow::FlutterWindow(const flutter::DartProject& project,
+                             std::function<bool()> on_first_frame)
+    : project_(project), on_first_frame_(std::move(on_first_frame)) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -24,11 +26,20 @@ bool FlutterWindow::OnCreate() {
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
+
   RegisterPlugins(flutter_controller_->engine());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
+    bool should_show = true;
+    if (on_first_frame_) {
+      auto callback = std::move(on_first_frame_);
+      on_first_frame_ = nullptr;
+      should_show = callback();
+    }
+    if (should_show) {
+      this->Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is

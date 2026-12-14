@@ -1,8 +1,10 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:desktop_window/desktop_window.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:system_date_time_format/system_date_time_format.dart';
@@ -31,16 +33,66 @@ import 'widgets/common/app_update_banner.dart';
 import 'utils/utils.dart';
 import 'widgets/dialogs/active_tasks_close_dialog.dart';
 
+const _startupChannel = MethodChannel('yaas/startup');
+
+void _logStartupStderr(String message) {
+  try {
+    stderr.writeln(message);
+  } catch (_) {}
+}
+
+void _installStartupHooks() {
+  var firstFrameDone = false;
+
+  final prevFlutterOnError = FlutterError.onError;
+  FlutterError.onError = (details) {
+    if (!firstFrameDone && !details.silent) {
+      _logStartupStderr(
+        '[YAAS] Startup FlutterError: ${details.exceptionAsString()}\n${details.stack ?? ''}',
+      );
+    }
+    if (prevFlutterOnError != null) {
+      prevFlutterOnError(details);
+    } else {
+      FlutterError.presentError(details);
+    }
+  };
+
+  final prevPlatformOnError = PlatformDispatcher.instance.onError;
+  PlatformDispatcher.instance.onError = (error, stack) {
+    if (!firstFrameDone) {
+      _logStartupStderr('[YAAS] Startup unhandled error: $error\n$stack');
+    }
+    return prevPlatformOnError?.call(error, stack) ?? false;
+  };
+
+  WidgetsBinding.instance.waitUntilFirstFrameRasterized.then((_) async {
+    firstFrameDone = true;
+    if (!Platform.isMacOS) return;
+    try {
+      await _startupChannel.invokeMethod<void>('firstFrameRendered');
+    } catch (_) {}
+  });
+}
+
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await FilePicker.skipEntitlementsChecks();
-  await DesktopWindow.setMinWindowSize(const Size(800, 650));
+  _installStartupHooks();
 
-  VideoPlayerMediaKit.ensureInitialized(
-    macOS: true,
-    windows: true,
-    linux: true,
-  );
+  try {
+    await FilePicker.skipEntitlementsChecks();
+    await DesktopWindow.setMinWindowSize(const Size(800, 650));
+
+    VideoPlayerMediaKit.ensureInitialized(
+      macOS: true,
+      windows: true,
+      linux: true,
+    );
+  } catch (error, stackTrace) {
+    _logStartupStderr(
+      '[YAAS] Pre-runApp plugin initialization failed: $error\n$stackTrace',
+    );
+  }
 
   runApp(
     MultiProvider(

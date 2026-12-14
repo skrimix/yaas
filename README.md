@@ -35,6 +35,19 @@ YAAS uses the following data directories by default:
 - Linux: `$XDG_DATA_HOME/YAAS` or `$HOME/.local/share/YAAS`
 - Windows: `%APPDATA%\YAAS`
 
+## Rendering & Troubleshooting
+
+YAAS uses Flutter's Impeller renderer by default (automatically falling back to Skia on older Macs) and includes a startup watchdog that offers to switch renderers if graphics initialization fails.
+
+You can also override the renderer manually via CLI flags, environment variables, or a `renderer.txt` file:
+
+- Flags: `--impeller`, `--skia` (`--disable-impeller`), `--software`, or `--renderer=<impeller|skia|software>`
+- Environment: `YAAS_RENDERER=<impeller|skia|software>` (plus `FLUTTER_LINUX_RENDERER=software` on Linux), `YAAS_SKIP_STARTUP_GUARD=1` to disable first-frame watchdog
+- Persistent file: place `renderer.txt` containing `impeller`, `skia`, or `software` next to the executable / `.AppImage` / `YAAS.app` or inside the data directory
+- Startup diagnostics and GUI `stderr` output are written to `logs/engine.log` inside the data directory
+
+See [`docs/rendering.md`](docs/rendering.md) for platform backends, fallback chains, and precedence details.
+
 ## License
 
 This project is licensed under the MIT License. See `LICENSE` for details.

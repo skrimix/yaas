@@ -6,14 +6,20 @@
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use aead_stream::{DecryptorBE32, EncryptorBE32, Nonce, StreamBE32};
-use async_compression::tokio::{bufread::ZstdDecoder, write::ZstdEncoder};
-use async_tar::{Archive as TarArchive, Builder as TarBuilder, HeaderMode};
+use aead_stream::{DecryptorBE32, NewStream as _, Nonce, StreamBE32, StreamPrimitive as _};
+use async_compression::{
+    Level as CompressionLevel,
+    tokio::{bufread::ZstdDecoder, write::ZstdEncoder},
+    zstd::CParameter as ZstdCParameter,
+};
+use async_tar::{Archive as TarArchive, Builder as TarBuilder, Header as TarHeader, HeaderMode};
 use blake3::Hasher;
 use chacha20poly1305::{Key, XChaCha20Poly1305};
 use tokio::fs;
 use tokio::io::{self as tokio_io, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 use zerocopy::{FromBytes as _, IntoBytes as _};
 use zerocopy_derive::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
@@ -23,7 +29,11 @@ const FRAME_LEN: usize = 4;
 const LAST_CHUNK_FLAG: u32 = 1 << 31;
 /// Default chunk size exponent used for framing (`1 << 22`, or 4 MiB).
 pub const DEFAULT_CHUNK_LOG2: u8 = 22;
-
+const TAR_FILE_READ_BUFFER_SIZE: usize = 1024 * 1024;
+const TAR_PIPE_WRITE_BUFFER_SIZE: usize = 256 * 1024;
+const INLINE_ENCRYPT_MAX_BYTES: usize = 64 * 1024;
+const MAX_PARALLEL_ENCRYPT_WORKERS: usize = 8;
+const MAX_ZSTD_WORKERS: usize = 4;
 type XChaChaStreamNonce = Nonce<XChaCha20Poly1305, StreamBE32<XChaCha20Poly1305>>;
 
 #[repr(C)]
@@ -282,15 +292,28 @@ pub struct FinishedYarc<W> {
 ///
 /// A `YarcWriter` owns the symmetric key and chunk size used to frame and
 /// encrypt outgoing YARCs.
+#[derive(Clone, Copy)]
 pub struct YarcWriter {
     key: [u8; 32],
     chunk_log2: u8,
+    compute_container_hash: bool,
 }
 
 impl YarcWriter {
     /// Creates a writer for containers encrypted with `key`.
     pub fn new(key: [u8; 32], chunk_log2: u8) -> Self {
-        Self { key, chunk_log2 }
+        Self {
+            key,
+            chunk_log2,
+            compute_container_hash: true,
+        }
+    }
+
+    /// Skips computing `YarcWriteSummary::container_hash` (leaving it zeroed)
+    /// when callers only need `plaintext_hash` and `container_len`.
+    pub fn without_container_hash(mut self) -> Self {
+        self.compute_container_hash = false;
+        self
     }
 
     /// Tars a directory and writes it as an encrypted `DirectoryTar` container.
@@ -332,7 +355,9 @@ impl YarcWriter {
         // Build the tar stream concurrently so compression/encryption can consume
         // it as the archive is produced.
         let tar_task = tokio::spawn(async move {
-            let mut builder = TarBuilder::new(tar_writer);
+            let buffered_writer =
+                tokio_io::BufWriter::with_capacity(TAR_PIPE_WRITE_BUFFER_SIZE, tar_writer);
+            let mut builder = TarBuilder::new(buffered_writer);
             builder.mode(HeaderMode::Deterministic);
             builder.follow_symlinks(false);
 
@@ -342,13 +367,20 @@ impl YarcWriter {
             match (append_result, writer_result) {
                 (Err(err), _) => Err(err),
                 (Ok(()), Err(err)) => Err(err),
-                (Ok(()), Ok(mut writer)) => writer.shutdown().await,
+                (Ok(()), Ok(mut writer)) => {
+                    writer.flush().await?;
+                    writer.shutdown().await
+                }
             }
         });
 
+        let writer = *self;
         match compression_scheme {
             CompressionScheme::None => {
-                let encrypt_result = self.encrypt_reader(tar_reader, out, header).await;
+                let encrypt_task = tokio::spawn(async move {
+                    writer.encrypt_reader(tar_reader, out, header, true).await
+                });
+                let encrypt_result = join_io_task(encrypt_task).await;
                 let tar_result = join_io_task(tar_task).await;
 
                 match (encrypt_result, tar_result) {
@@ -361,30 +393,61 @@ impl YarcWriter {
                 let (compressed_reader, compressed_writer) = tokio::io::duplex(pipe_capacity);
                 let compression_task = tokio::spawn(async move {
                     let mut tar_reader = tar_reader;
-                    let mut encoder = ZstdEncoder::new(compressed_writer);
-                    let mut plaintext_hasher = Hasher::new();
-                    let mut plaintext_len = 0_u64;
-                    let mut buf = vec![0; pipe_capacity];
+                    let zstd_workers = available_workers(MAX_ZSTD_WORKERS) as u32;
+                    let mut encoder = if zstd_workers > 1 {
+                        ZstdEncoder::with_quality_and_params(
+                            compressed_writer,
+                            CompressionLevel::Default,
+                            &[ZstdCParameter::nb_workers(zstd_workers)],
+                        )
+                    } else {
+                        ZstdEncoder::new(compressed_writer)
+                    };
+
+                    let (hash_tx, mut hash_rx) = mpsc::channel::<Vec<u8>>(2);
+                    let (recycle_tx, mut recycle_rx) = mpsc::channel::<Vec<u8>>(4);
+                    let hash_task = tokio::task::spawn_blocking(move || {
+                        let mut hasher = Hasher::new();
+                        let mut len = 0_u64;
+                        while let Some(mut chunk) = hash_rx.blocking_recv() {
+                            len += chunk.len() as u64;
+                            hasher.update(&chunk);
+                            chunk.clear();
+                            let _ = recycle_tx.try_send(chunk);
+                        }
+                        Ok(PayloadSummary {
+                            plaintext_len: len,
+                            plaintext_hash: *hasher.finalize().as_bytes(),
+                        })
+                    });
 
                     loop {
+                        let mut buf = recycle_rx
+                            .try_recv()
+                            .unwrap_or_else(|_| Vec::with_capacity(pipe_capacity));
+                        buf.resize(pipe_capacity, 0);
                         let read = tar_reader.read(&mut buf).await?;
                         if read == 0 {
                             break;
                         }
-
-                        plaintext_len += read as u64;
-                        plaintext_hasher.update(&buf[..read]);
-                        encoder.write_all(&buf[..read]).await?;
+                        buf.truncate(read);
+                        encoder.write_all(&buf).await?;
+                        if hash_tx.send(buf).await.is_err() {
+                            break;
+                        }
                     }
+                    drop(hash_tx);
 
                     encoder.shutdown().await?;
-                    Ok(PayloadSummary {
-                        plaintext_len,
-                        plaintext_hash: *plaintext_hasher.finalize().as_bytes(),
-                    })
+                    join_io_task(hash_task).await
                 });
 
-                let encrypt_result = self.encrypt_reader(compressed_reader, out, header).await;
+                let encrypt_task = tokio::spawn(async move {
+                    writer
+                        .encrypt_reader(compressed_reader, out, header, false)
+                        .await
+                });
+                let encrypt_result = join_io_task(encrypt_task).await;
                 let compression_result = join_io_task(compression_task).await;
                 let tar_result = join_io_task(tar_task).await;
 
@@ -432,7 +495,7 @@ impl YarcWriter {
         match compression_scheme {
             CompressionScheme::None => {
                 let reader = SliceAsyncReader::new(bytes);
-                self.encrypt_reader(reader, out, header).await
+                self.encrypt_reader(reader, out, header, true).await
             }
             CompressionScheme::Zstd => {
                 let payload_summary = payload_summary(bytes);
@@ -442,7 +505,7 @@ impl YarcWriter {
 
                 let compressed = encoder.into_inner().inner;
                 let reader = SliceAsyncReader::new(&compressed);
-                let finished = self.encrypt_reader(reader, out, header).await?;
+                let finished = self.encrypt_reader(reader, out, header, false).await?;
                 Ok(rewrite_plaintext_summary(finished, payload_summary))
             }
         }
@@ -453,6 +516,7 @@ impl YarcWriter {
         mut input: R,
         mut out: O,
         header: YarcHeader,
+        hash_plaintext: bool,
     ) -> io::Result<FinishedYarc<O>> {
         let chunk_size = header.chunk_size()?;
         let header_bytes = header.encode();
@@ -460,71 +524,181 @@ impl YarcWriter {
 
         out.write_all(&header_bytes).await?;
 
-        let mut encryptor: EncryptorBE32<XChaCha20Poly1305> = EncryptorBE32::new(
-            &Key::from(self.key),
-            &XChaChaStreamNonce::from(nonce_prefix),
-        );
+        let mut first_buf = Vec::with_capacity(chunk_size + 16);
+        let first_is_last =
+            Self::read_plaintext_chunk(&mut input, &mut first_buf, chunk_size).await?;
 
-        let mut yarc_hasher = Hasher::new();
-        yarc_hasher.update(&header_bytes);
-        let mut plaintext_hasher = Hasher::new();
-
-        let mut plaintext_len = 0_u64;
-        let mut yarc_len = HEADER_LEN as u64;
-        let mut chunk_buf = vec![0; chunk_size];
-
-        loop {
-            // Each frame carries one AEAD-encrypted plaintext chunk. The last
-            // frame is marked in-band in the frame header.
-            let is_last = self
-                .read_plaintext_chunk(&mut input, &mut chunk_buf, chunk_size)
-                .await?;
-            plaintext_len += chunk_buf.len() as u64;
-            plaintext_hasher.update(&chunk_buf);
-
-            if is_last {
-                encryptor
-                    .encrypt_last_in_place(&header_bytes, &mut chunk_buf)
-                    .map_err(aead_err)?;
-                Self::write_frame(
-                    &mut out,
-                    &mut yarc_hasher,
-                    &mut yarc_len,
-                    is_last,
-                    &chunk_buf,
-                )
-                .await?;
-                break;
-            }
-
-            encryptor
-                .encrypt_next_in_place(&header_bytes, &mut chunk_buf)
+        if first_is_last && first_buf.len() <= INLINE_ENCRYPT_MAX_BYTES {
+            let plaintext_len = first_buf.len() as u64;
+            let plaintext_hash = if hash_plaintext {
+                *blake3::hash(&first_buf).as_bytes()
+            } else {
+                [0_u8; 32]
+            };
+            let stream = StreamBE32::<XChaCha20Poly1305>::new(
+                &Key::from(self.key),
+                &XChaChaStreamNonce::from(nonce_prefix),
+            );
+            stream
+                .encrypt_in_place(0, true, &header_bytes, &mut first_buf)
                 .map_err(aead_err)?;
+
+            let mut yarc_hasher = self.compute_container_hash.then(|| {
+                let mut hasher = Hasher::new();
+                hasher.update(&header_bytes);
+                hasher
+            });
+            let mut yarc_len = HEADER_LEN as u64;
             Self::write_frame(
                 &mut out,
-                &mut yarc_hasher,
+                yarc_hasher.as_mut(),
                 &mut yarc_len,
-                is_last,
-                &chunk_buf,
+                true,
+                &first_buf,
             )
             .await?;
+
+            return Ok(FinishedYarc {
+                out,
+                summary: YarcWriteSummary {
+                    header,
+                    plaintext_len,
+                    plaintext_hash,
+                    compressed_len: plaintext_len,
+                    container_len: yarc_len,
+                    container_hash: yarc_hasher
+                        .map(|hasher| *hasher.finalize().as_bytes())
+                        .unwrap_or([0_u8; 32]),
+                },
+            });
         }
+
+        let parallel_workers = available_workers(MAX_PARALLEL_ENCRYPT_WORKERS);
+        let stream = Arc::new(StreamBE32::<XChaCha20Poly1305>::new(
+            &Key::from(self.key),
+            &XChaChaStreamNonce::from(nonce_prefix),
+        ));
+        let compute_container_hash = self.compute_container_hash;
+
+        let (free_buf_tx, mut free_buf_rx) = mpsc::channel::<Vec<u8>>(parallel_workers + 3);
+        let (to_hash_tx, mut to_hash_rx) = mpsc::channel::<(u32, bool, Vec<u8>)>(2);
+        let (to_write_tx, mut to_write_rx) =
+            mpsc::channel::<tokio::task::JoinHandle<io::Result<(bool, Vec<u8>)>>>(parallel_workers);
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let hasher_handle = tokio::task::spawn_blocking(move || -> io::Result<(u64, [u8; 32])> {
+            let mut plaintext_hasher = hash_plaintext.then(Hasher::new);
+            let mut plaintext_len = 0_u64;
+
+            while let Some((position, is_last, mut chunk_buf)) = to_hash_rx.blocking_recv() {
+                plaintext_len += chunk_buf.len() as u64;
+                if let Some(hasher) = plaintext_hasher.as_mut() {
+                    hasher.update(&chunk_buf);
+                }
+
+                let stream = stream.clone();
+                let enc_handle = rt_handle.spawn_blocking(move || {
+                    stream
+                        .encrypt_in_place(position, is_last, &header_bytes, &mut chunk_buf)
+                        .map_err(aead_err)?;
+                    Ok((is_last, chunk_buf))
+                });
+                if to_write_tx.blocking_send(enc_handle).is_err() {
+                    break;
+                }
+            }
+
+            let plaintext_hash = plaintext_hasher
+                .map(|hasher| *hasher.finalize().as_bytes())
+                .unwrap_or([0_u8; 32]);
+            Ok((plaintext_len, plaintext_hash))
+        });
+
+        let reader_fut = async move {
+            if to_hash_tx
+                .send((0_u32, first_is_last, first_buf))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+
+            if !first_is_last {
+                let mut position = 0_u32;
+                loop {
+                    position = position
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_data("AEAD error"))?;
+                    let mut chunk_buf = free_buf_rx
+                        .try_recv()
+                        .unwrap_or_else(|_| Vec::with_capacity(chunk_size + 16));
+                    let is_last =
+                        Self::read_plaintext_chunk(&mut input, &mut chunk_buf, chunk_size).await?;
+                    if !is_last && position == u32::MAX {
+                        return Err(invalid_data("AEAD error"));
+                    }
+                    if to_hash_tx
+                        .send((position, is_last, chunk_buf))
+                        .await
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
+                    if is_last {
+                        break;
+                    }
+                }
+            }
+
+            Ok::<(), io::Error>(())
+        };
+
+        let out_ref = &mut out;
+        let writer_fut = async move {
+            let mut yarc_hasher = compute_container_hash.then(|| {
+                let mut hasher = Hasher::new();
+                hasher.update(&header_bytes);
+                hasher
+            });
+            let mut yarc_len = HEADER_LEN as u64;
+
+            while let Some(enc_handle) = to_write_rx.recv().await {
+                let (is_last, mut ciphertext_buf) = join_io_task(enc_handle).await?;
+                Self::write_frame(
+                    out_ref,
+                    yarc_hasher.as_mut(),
+                    &mut yarc_len,
+                    is_last,
+                    &ciphertext_buf,
+                )
+                .await?;
+                ciphertext_buf.clear();
+                let _ = free_buf_tx.try_send(ciphertext_buf);
+            }
+
+            let container_hash = yarc_hasher
+                .map(|hasher| *hasher.finalize().as_bytes())
+                .unwrap_or([0_u8; 32]);
+            Ok::<(u64, [u8; 32]), io::Error>((yarc_len, container_hash))
+        };
+
+        let ((), (yarc_len, container_hash)) = tokio::try_join!(reader_fut, writer_fut)?;
+        let (plaintext_len, plaintext_hash) = join_io_task(hasher_handle).await?;
 
         Ok(FinishedYarc {
             out,
             summary: YarcWriteSummary {
                 header,
                 plaintext_len,
-                plaintext_hash: *plaintext_hasher.finalize().as_bytes(),
+                plaintext_hash,
                 compressed_len: plaintext_len,
                 container_len: yarc_len,
-                container_hash: *yarc_hasher.finalize().as_bytes(),
+                container_hash,
             },
         })
     }
 
     async fn read_plaintext_chunk<R: AsyncRead + Unpin>(
-        &self,
         input: &mut R,
         chunk_buf: &mut Vec<u8>,
         chunk_size: usize,
@@ -547,7 +721,7 @@ impl YarcWriter {
     /// Writes a frame header followed by the encrypted chunk bytes.
     async fn write_frame<W: AsyncWrite + Unpin>(
         out: &mut W,
-        hasher: &mut Hasher,
+        hasher: Option<&mut Hasher>,
         yarc_len: &mut u64,
         is_last: bool,
         ciphertext: &[u8],
@@ -564,8 +738,10 @@ impl YarcWriter {
         out.write_all(&frame_bytes).await?;
         out.write_all(ciphertext).await?;
 
-        hasher.update(&frame_bytes);
-        hasher.update(ciphertext);
+        if let Some(hasher) = hasher {
+            hasher.update(&frame_bytes);
+            hasher.update(ciphertext);
+        }
         *yarc_len += FRAME_LEN as u64 + u64::from(len);
         Ok(())
     }
@@ -904,6 +1080,7 @@ struct CanonicalDirEntry {
     src_path: PathBuf,
     archive_path: PathBuf,
     is_dir: bool,
+    is_file: bool,
 }
 
 async fn append_directory_tree_canonical<W: AsyncWrite + Unpin + Send + Sync>(
@@ -923,12 +1100,24 @@ async fn append_directory_children_canonical<W: AsyncWrite + Unpin + Send + Sync
     entries.sort_by(|left, right| left.archive_path.cmp(&right.archive_path));
 
     for entry in entries {
+        if entry.is_file {
+            let file = fs::File::open(&entry.src_path).await?;
+            let stat = file.metadata().await?;
+            if stat.is_file() {
+                let mut header = TarHeader::new_gnu();
+                header.set_metadata_in_mode(&stat, HeaderMode::Deterministic);
+                let reader = tokio_io::BufReader::with_capacity(TAR_FILE_READ_BUFFER_SIZE, file);
+                builder
+                    .append_data(&mut header, &entry.archive_path, reader)
+                    .await?;
+                continue;
+            }
+        }
+
         builder
             .append_path_with_name(&entry.src_path, &entry.archive_path)
             .await?;
         if entry.is_dir {
-            // TODO: Replace this boxed async recursion with an explicit stack to
-            // avoid per-directory future allocations on large directory trees.
             Box::pin(append_directory_children_canonical(
                 builder,
                 &entry.src_path,
@@ -955,10 +1144,17 @@ async fn read_directory_entries_canonical(
             archive_path: archive_dir.join(entry.file_name()),
             src_path: entry.path(),
             is_dir: file_type.is_dir(),
+            is_file: file_type.is_file(),
         });
     }
 
     Ok(canonical_entries)
+}
+
+fn available_workers(max_workers: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|count| count.get().clamp(1, max_workers))
+        .unwrap_or(1)
 }
 
 fn payload_summary(bytes: &[u8]) -> PayloadSummary {
@@ -1019,6 +1215,7 @@ mod tests {
     use filetime::{FileTime, set_file_mtime};
 
     use super::*;
+    use aead_stream::EncryptorBE32;
 
     #[test]
     fn stream_ciphertext_matches_known_vector() {
@@ -1351,6 +1548,7 @@ mod tests {
                 SliceAsyncReader::new(b"not a zstd stream"),
                 VecAsyncWriter::new(),
                 header,
+                false,
             )
             .await?
             .out
@@ -1555,5 +1753,55 @@ mod tests {
             .expect("clock should be after unix epoch")
             .as_nanos();
         std::env::temp_dir().join(format!("{prefix}-{}-{unique}", std::process::id()))
+    }
+
+    #[tokio::test]
+    async fn parallel_multiframe_encryption_round_trips_and_supports_skipping_container_hash()
+    -> io::Result<()> {
+        let payload: Vec<u8> = (0..(10 * 4096 + 777))
+            .map(|index| ((index * 31 + 17) % 251) as u8)
+            .collect();
+
+        let with_hash = YarcWriter::new([33; 32], 12)
+            .encrypt_bytes(PayloadKind::Manifest, &payload, Vec::new())
+            .await?;
+        assert!(count_yarc_frames(&with_hash.out)? >= 11);
+        assert_eq!(with_hash.summary.plaintext_len, payload.len() as u64);
+        assert_eq!(
+            with_hash.summary.plaintext_hash,
+            *blake3::hash(&payload).as_bytes()
+        );
+        assert_eq!(
+            with_hash.summary.container_hash,
+            *blake3::hash(&with_hash.out).as_bytes()
+        );
+
+        let without_hash = YarcWriter::new([33; 32], 12)
+            .without_container_hash()
+            .encrypt_bytes(PayloadKind::Manifest, &payload, Vec::new())
+            .await?;
+        assert_eq!(
+            without_hash.summary.plaintext_hash,
+            with_hash.summary.plaintext_hash
+        );
+        assert_eq!(
+            without_hash.summary.container_len,
+            with_hash.summary.container_len
+        );
+        assert_eq!(without_hash.summary.container_hash, [0_u8; 32]);
+
+        let reader = YarcReader::new([33; 32]);
+        let (decoded_a, _) = reader
+            .decrypt_to_bytes(std::io::Cursor::new(with_hash.out), PayloadKind::Manifest)
+            .await?;
+        let (decoded_b, _) = reader
+            .decrypt_to_bytes(
+                std::io::Cursor::new(without_hash.out),
+                PayloadKind::Manifest,
+            )
+            .await?;
+        assert_eq!(decoded_a, payload);
+        assert_eq!(decoded_b, payload);
+        Ok(())
     }
 }

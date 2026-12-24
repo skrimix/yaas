@@ -55,6 +55,7 @@ tracing-subscriber = { version = "0.3.23", features = [
 which = { version = "8.0.6", features = ["tracing"] }
 time = { version = "0.3.55", features = ["formatting", "macros", "local-offset"] }
 sanitize-filename = "0.6.0"
+httpdate = "1.0.3"
 reqwest = { version = "0.12.28", default-features = false, features = [
     "json",
     "rustls-tls",

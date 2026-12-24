@@ -1354,6 +1354,7 @@ dependencies = [
  "fs4",
  "futures",
  "git2",
+ "httpdate",
  "humansize",
  "lazy-regex",
  "log",

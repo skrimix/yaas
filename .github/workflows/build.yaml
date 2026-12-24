@@ -25,7 +25,7 @@ jobs:
   prepare:
     name: Prepare Flutter project files
     if: github.event_name != 'pull_request'
-    runs-on: macos-26
+    runs-on: macos-26-intel
     permissions:
       contents: write
     outputs:

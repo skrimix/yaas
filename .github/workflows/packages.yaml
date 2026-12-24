@@ -50,7 +50,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, windows-2025, macos-26]
+        runner: [ubuntu-24.04, windows-2025, macos-26-intel]
         include:
           - runner: ubuntu-24.04
             target: linux
@@ -60,7 +60,7 @@ jobs:
             target: windows
             build-path: build/windows/x64/runner/Release/
             identity-path: build/windows/x64/runner/Release/build-identity.json
-          - runner: macos-26
+          - runner: macos-26-intel
             target: macos
             build-path: build/macos/Build/Products/Release/YAAS-macos.zip
             identity-path: build/macos/Build/Products/Release/build-identity.json
